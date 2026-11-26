@@ -198,6 +198,65 @@ def test_logits_stage_rejects_misaligned_targets_and_unknown_strategy():
         bpm_logits_loss(SimpleNamespace(strategy="torchtitan"), BPMConfig(), data, torch.randn(1, 8, VOCAB), "thd")
 
 
+def test_megatron_logits_stage_forwards_pack_and_cp_kwargs(monkeypatch):
+    import sys
+    import types
+
+    data = _micro_batch()
+    calls = []
+
+    def fake_thd(tensor, *, pre_process, quant_align_size=None, local_cp_size=None, cp_layout="zigzag"):
+        calls.append(("thd", pre_process, quant_align_size, local_cp_size, cp_layout))
+        return (tensor.values().unsqueeze(0),)
+
+    def fake_bshd(tensor, *, pre_process, use_fp8_padding=False):
+        calls.append(("bshd", pre_process, use_fp8_padding))
+        return (tensor.values().unsqueeze(0),)
+
+    megatron_pkg = types.ModuleType("megatron")
+    megatron_core = types.ModuleType("megatron.core")
+    parallel_state = types.ModuleType("megatron.core.parallel_state")
+    parallel_state.get_tensor_model_parallel_world_size = lambda: 1
+    megatron_core.parallel_state = parallel_state
+    megatron_pkg.core = megatron_core
+    mcore_util = types.ModuleType("verl.models.mcore.util")
+    mcore_util.preprocess_thd_engine = fake_thd
+    mcore_util.preprocess_bshd_engine = fake_bshd
+    monkeypatch.setitem(sys.modules, "megatron", megatron_pkg)
+    monkeypatch.setitem(sys.modules, "megatron.core", megatron_core)
+    monkeypatch.setitem(sys.modules, "megatron.core.parallel_state", parallel_state)
+    monkeypatch.setitem(sys.modules, "verl.models.mcore.util", mcore_util)
+
+    logits = torch.randn(1, 8, VOCAB)
+    actor = SimpleNamespace(strategy="megatron")
+    bpm_distillation_ppo_loss(
+        actor,
+        None,
+        BPMConfig(beta=0.0),
+        data=data,
+        student_logits=logits,
+        data_format="thd",
+        quant_align_size=16,
+        cp_layout="contiguous",
+        local_cp_size=2,
+    )
+    bpm_distillation_ppo_loss(
+        actor,
+        None,
+        BPMConfig(beta=0.0),
+        data=data,
+        student_logits=logits,
+        data_format="bshd",
+        quant_align_size=16,
+    )
+    assert calls == [
+        ("thd", True, 16, 2, "contiguous"),
+        ("thd", True, 16, 2, "contiguous"),
+        ("bshd", True, True),
+        ("bshd", True, True),
+    ]
+
+
 @pytest.mark.parametrize(
     ("override", "message"),
     [

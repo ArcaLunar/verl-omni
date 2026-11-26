@@ -31,12 +31,15 @@ __all__ = [
     "TeacherRequest",
     "build_teacher_request",
     "normalize_think_seam",
+    "student_prompt_opens_think",
     "student_response_text",
     "teacher_response_rows",
 ]
 
 _THINK_OPEN = "<think>"
+_THINK_OPEN_BYTES = _THINK_OPEN.encode("utf-8")
 _THINK_CLOSE = "</think>"
+_PROMPT_TAIL_TOKENS = 16
 
 
 @dataclass
@@ -83,16 +86,40 @@ def student_response_text(bridge: TokenizerBridge, student_response_ids: list[in
         return None
 
 
-def normalize_think_seam(prompt_text: str, response_text: str) -> str:
+def student_prompt_opens_think(bridge: TokenizerBridge, student_prompt_ids: list[int]) -> bool:
+    """Return whether the student prompt ends with an open ``<think>`` tag (ignoring trailing whitespace).
+
+    Args:
+        bridge: Tokenizer bridge of the pair.
+        student_prompt_ids: Rendered student prompt token ids.
+
+    Returns:
+        bool: ``True`` if the decoded prompt suffix ends with ``<think>``.
+    """
+    pieces: list[bytes] = []
+    for token_id in reversed(student_prompt_ids[-_PROMPT_TAIL_TOKENS:]):
+        data = bridge.student_token_bytes.get(token_id)
+        if data is None:
+            break
+        pieces.append(data)
+    if not pieces:
+        return False
+    tail = b"".join(reversed(pieces)).rstrip(b" \t\r\n")
+    return tail.endswith(_THINK_OPEN_BYTES)
+
+
+def normalize_think_seam(prompt_text: str, response_text: str, *, student_prompt_opens: bool = False) -> str:
     """Balance the ``<think>`` tag at the teacher's prompt/response seam.
 
     A teacher template that pre-fills ``<think>`` would see it twice when the student
-    generated its own; a teacher template that does not would see a bare ``</think>``.
-    Only the prompt changes; byte alignment covers the response alone.
+    generated its own; a teacher template that does not would see a bare ``</think>`` (or
+    a clipped thinking response whose student prompt already opened ``<think>``). Only the
+    prompt changes; byte alignment covers the response alone.
 
     Args:
         prompt_text: Teacher-rendered prompt.
         response_text: Student response text.
+        student_prompt_opens: Whether the student's rendered prompt pre-filled ``<think>``.
 
     Returns:
         str: The adjusted prompt text.
@@ -102,7 +129,7 @@ def normalize_think_seam(prompt_text: str, response_text: str) -> str:
     response_opens = response_text.lstrip().startswith(_THINK_OPEN)
     if prompt_opens and response_opens:
         return stripped[: -len(_THINK_OPEN)]
-    if not prompt_opens and not response_opens and _THINK_CLOSE in response_text:
+    if not prompt_opens and not response_opens and (student_prompt_opens or _THINK_CLOSE in response_text):
         return prompt_text + _THINK_OPEN + "\n"
     return prompt_text
 
@@ -116,6 +143,7 @@ def build_teacher_request(
     chat_template_kwargs: Optional[dict[str, Any]] = None,
     generation_suffix: str = "",
     tools: Optional[list[dict[str, Any]]] = None,
+    student_prompt_opens: bool = False,
 ) -> TeacherRequest:
     """Render the prompt with the teacher template and tokenize prompt and response.
 
@@ -132,6 +160,7 @@ def build_teacher_request(
         generation_suffix: Text appended to the rendered generation prompt, where the
             assistant answer starts.
         tools: Tool schemas passed to the chat template.
+        student_prompt_opens: Whether the student's rendered prompt pre-filled ``<think>``.
 
     Returns:
         TeacherRequest: Teacher prefill ids.
@@ -146,7 +175,9 @@ def build_teacher_request(
     if tools is not None:
         template_kwargs["tools"] = tools
     prompt_text = owner.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, **template_kwargs)
-    prompt_text = normalize_think_seam(prompt_text + generation_suffix, response_text)
+    prompt_text = normalize_think_seam(
+        prompt_text + generation_suffix, response_text, student_prompt_opens=student_prompt_opens
+    )
     prompt_ids = tokenizer.encode(prompt_text, add_special_tokens=False)
     response_ids = tokenizer.encode(response_text, add_special_tokens=False)
     return TeacherRequest(prompt_ids=prompt_ids, response_ids=response_ids, stop_id=int(tokenizer.eos_token_id))

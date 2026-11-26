@@ -47,6 +47,7 @@ def _tokenizer(vocab_size: int) -> PreTrainedTokenizerFast:
     )
     backend.train_from_iterator(CORPUS, trainer=trainer)
     tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<|endoftext|>")
+    tokenizer.add_tokens(["<think>", "</think>"])
     tokenizer.chat_template = TEMPLATE
     return tokenizer
 
@@ -78,7 +79,7 @@ def tokenizers_pair():
     return _tokenizer(320), _tokenizer(290)
 
 
-def _teacher(tokenizers_pair, client, **config):
+def _teacher(tokenizers_pair, client, *, teacher_max_model_len=None, **config):
     student, teacher = tokenizers_pair
     return BPMTeacher(
         bridge=TokenizerBridge.from_tokenizers(student, teacher),
@@ -87,6 +88,7 @@ def _teacher(tokenizers_pair, client, **config):
         client=client,
         bpm_config=BPMConfig(**config),
         topk=TOPK,
+        teacher_max_model_len=teacher_max_model_len,
     )
 
 
@@ -142,3 +144,75 @@ async def test_unsupported_modality_and_invalid_text_skip_the_teacher(tokenizers
     kinds = unpack_targets(packed_ids, packed_ids.float())[0]
     assert set(kinds[len(prompt_ids) - 1 : -1].tolist()) == {RowKind.BYTE_MISMATCH}
     assert client.calls == []
+
+
+@pytest.mark.asyncio
+async def test_audio_data_is_forwarded_when_teacher_accepts_audio(tokenizers_pair):
+    student, _ = tokenizers_pair
+    client = FakeTeacherClient()
+    bpm = _teacher(tokenizers_pair, client, teacher_modalities=["audio"])
+    prompt_ids, response_ids = _student_sample(student)
+    messages = [{"role": "user", "content": "Listen."}]
+
+    await bpm.packed_targets(prompt_ids, response_ids, messages, {"audios": ["clip"]})
+    assert client.calls[0]["audio_data"] == ["clip"]
+
+
+@pytest.mark.asyncio
+async def test_clipped_thinking_student_still_opens_think_on_teacher_prompt(tokenizers_pair):
+    student, teacher = tokenizers_pair
+    client = FakeTeacherClient()
+    bpm = _teacher(tokenizers_pair, client)
+    prompt_ids, _ = _student_sample(student)
+    prompt_ids = prompt_ids + student.encode("<think>\n", add_special_tokens=False)
+    clipped_response = student.encode("still reasoning", add_special_tokens=False)
+    messages = [{"role": "user", "content": "Why 42?"}]
+
+    await bpm.packed_targets(prompt_ids, clipped_response, messages, None)
+    expected_prefix = "<|im_start|>user\nWhy 42?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    assert teacher.decode(client.calls[0]["prompt_ids"]).startswith(expected_prefix)
+
+
+@pytest.mark.asyncio
+async def test_teacher_context_overflow_truncates_or_skips_cleanly(tokenizers_pair):
+    student, teacher = tokenizers_pair
+    prompt_ids, response_ids = _student_sample(student)
+    messages = [{"role": "user", "content": "Why 42?"}]
+    teacher_prompt_text = teacher.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    teacher_prompt_len = len(teacher.encode(teacher_prompt_text, add_special_tokens=False))
+
+    # Room for 2 teacher response tokens + stop + 1 generated token: prefix trains, tail is UNSYNCED.
+    client = FakeTeacherClient()
+    bpm = _teacher(tokenizers_pair, client, teacher_max_model_len=teacher_prompt_len + 4)
+    packed_ids, _ = await bpm.packed_targets(prompt_ids, response_ids, messages, None)
+    kinds = unpack_targets(packed_ids, packed_ids.float())[0][len(prompt_ids) - 1 : -1].tolist()
+    assert len(client.calls[0]["prompt_ids"]) == teacher_prompt_len + 3
+    assert any(k in TRAINED_KINDS for k in kinds)
+    assert kinds[-1] == RowKind.NONE  # stop row withheld when the teacher truncated the tail
+    assert RowKind.UNSYNCED in kinds
+
+    # Prompt alone exceeds max_model_len: skip without calling the teacher.
+    skip_client = FakeTeacherClient()
+    skip_bpm = _teacher(tokenizers_pair, skip_client, teacher_max_model_len=teacher_prompt_len)
+    packed_ids, _ = await skip_bpm.packed_targets(prompt_ids, response_ids, messages, None)
+    kinds = unpack_targets(packed_ids, packed_ids.float())[0][len(prompt_ids) - 1 : -1].tolist()
+    assert set(kinds) == {RowKind.UNSYNCED}
+    assert skip_client.calls == []
+
+    # Post-expansion overflow raised by the server returns UNSYNCED; unrelated ValueError propagates.
+    class OverflowClient:
+        def __init__(self, msg):
+            self.msg = msg
+
+        async def generate(self, *args, **kwargs):
+            raise ValueError(self.msg)
+
+    overflow_bpm = _teacher(tokenizers_pair, OverflowClient("Prompt exceeds maximum context length (16384)."))
+    packed_ids, _ = await overflow_bpm.packed_targets(prompt_ids, response_ids, messages, None)
+    assert set(unpack_targets(packed_ids, packed_ids.float())[0][len(prompt_ids) - 1 : -1].tolist()) == {
+        RowKind.UNSYNCED
+    }
+
+    broken_bpm = _teacher(tokenizers_pair, OverflowClient("unexpected schema error"))
+    with pytest.raises(ValueError, match="unexpected schema error"):
+        await broken_bpm.packed_targets(prompt_ids, response_ids, messages, None)

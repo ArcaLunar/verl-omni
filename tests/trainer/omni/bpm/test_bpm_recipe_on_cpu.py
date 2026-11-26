@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The BPM recipe composes into a valid config: native vLLM VLM teacher, BPM loss, BPM agent loop."""
+"""The Qwen3.5-0.8B / Qwen3-VL-32B-Thinking BPM recipe composes into a valid config."""
 
 import os
 import subprocess
@@ -24,13 +24,13 @@ from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.import_utils import load_class_from_fqn
 from verl.workers.config import DistillationTeacherModelConfig
 
+from verl_omni.pipelines.model_base import OmniModelBase
 from verl_omni.trainer.omni.bpm.agent_loop import BPMAgentLoopManagerTQ
 from verl_omni.trainer.omni.omni_algos import build_omni_distillation_actor_loss
 
 REPO_ROOT = Path(__file__).parents[4]
-RECIPE_DIR = REPO_ROOT / "examples/bpm_trainer/qwen3_omni"
-LAUNCHER = RECIPE_DIR / "run_qwen3_omni_thinker_bpm_lora_mmk12_qwen3_5.sh"
-NPU_LAUNCHER = RECIPE_DIR / "run_qwen3_omni_thinker_bpm_lora_mmk12_qwen3_5_npu.sh"
+LAUNCHER = REPO_ROOT / "examples/bpm_trainer/qwen3_5/run_qwen3_5_0_8b_bpm_lora_mmk12_qwen3_vl_32b_thinking.sh"
+NPU_LAUNCHER = REPO_ROOT / "examples/bpm_trainer/qwen3_5/run_qwen3_5_0_8b_bpm_lora_mmk12_qwen3_vl_32b_thinking_npu.sh"
 
 
 def _launcher_argv(tmp_path, *extra, launcher=LAUNCHER, **env_overrides):
@@ -57,49 +57,69 @@ def _compose(argv):
 @pytest.fixture(scope="module")
 def recipe_config(tmp_path_factory):
     result, argv = _launcher_argv(
-        tmp_path_factory.mktemp("bpm-recipe"), "trainer.total_epochs=1", TEACHER_PATH="/models/qwen3.5-35b-a3b"
+        tmp_path_factory.mktemp("bpm-recipe"),
+        "trainer.total_epochs=1",
+        STUDENT_PATH="/models/qwen3.5-0.8b",
+        TEACHER_PATH="/models/qwen3-vl-32b-thinking",
     )
     assert result.returncode == 0, result.stderr
     return _compose(argv)
 
 
-def test_recipe_uses_a_native_vllm_vlm_teacher(recipe_config):
+def test_recipe_uses_a_native_vllm_thinking_vlm_teacher(recipe_config):
+    assert OmniModelBase.peek_class("Qwen3VLForConditionalGeneration", "thinker") is None
     distillation = omega_conf_to_dataclass(recipe_config.distillation)
     [teacher] = distillation.teacher_models.values()
     assert type(teacher) is DistillationTeacherModelConfig
-    assert teacher.model_path == "/models/qwen3.5-35b-a3b"
+    assert teacher.model_path == "/models/qwen3-vl-32b-thinking"
     assert teacher.inference.name == "vllm"
     assert teacher.num_replicas == 2  # 4 teacher GPUs at TP=2
-    assert teacher.inference.engine_kwargs["vllm"]["max_logprobs"] == 64
+    assert teacher.inference.max_model_len == 32768
+    assert teacher.inference.engine_kwargs["vllm"]["max_logprobs"] == 128
     assert not teacher.inference.enable_prefix_caching
     assert distillation.distillation_loss.loss_settings.use_topk
 
 
+def test_recipe_keeps_the_student_on_native_vllm_with_thinking_enabled(recipe_config):
+    assert recipe_config.actor_rollout_ref.model.path == "/models/qwen3.5-0.8b"
+    assert recipe_config.actor_rollout_ref.rollout.name == "vllm"
+    assert "vllm_omni" not in recipe_config.actor_rollout_ref.rollout.engine_kwargs
+    assert recipe_config.actor_rollout_ref.model.exclude_modules == ".*visual.*"
+    assert recipe_config.data.apply_chat_template_kwargs.enable_thinking is True
+    targets = list(recipe_config.actor_rollout_ref.model.target_modules)
+    assert {"q_proj", "k_proj", "v_proj", "o_proj"} <= set(targets)
+    assert {"in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj"} <= set(targets)
+
+
 def test_recipe_defaults_to_hugging_face_model_ids(tmp_path):
-    # Empty overrides clear any STUDENT_PATH / TEACHER_PATH exported by the caller.
     result, argv = _launcher_argv(tmp_path, "trainer.total_epochs=1", STUDENT_PATH="", TEACHER_PATH="")
     assert result.returncode == 0, result.stderr
     config = _compose(argv)
-    assert config.actor_rollout_ref.model.path == "Qwen/Qwen3-Omni-30B-A3B-Instruct"
+    assert config.actor_rollout_ref.model.path == "Qwen/Qwen3.5-0.8B"
     [teacher] = omega_conf_to_dataclass(config.distillation).teacher_models.values()
-    assert teacher.model_path == "Qwen/Qwen3.5-35B-A3B"
+    assert teacher.model_path == "Qwen/Qwen3-VL-32B-Thinking"
 
 
 def test_recipe_builds_the_bpm_loss_and_agent_loop(recipe_config):
     loss_fn = build_omni_distillation_actor_loss(recipe_config)
     bpm = loss_fn.keywords["bpm_config"]
-    assert (bpm.beta, bpm.whitespace_mask, bpm.teacher_modalities) == (0.0, "all", ["image"])
+    assert (bpm.beta, bpm.whitespace_mask, bpm.teacher_modalities) == (0.5, "indentation", ["image"])
+    assert bpm.teacher_chat_template_kwargs == {"enable_thinking": True}
     assert bpm.teacher_generation_suffix == ""
     assert bpm.teacher_mm_processor_kwargs == {}
     manager_fqn = recipe_config.actor_rollout_ref.rollout.agent.agent_loop_manager_class
     assert load_class_from_fqn(manager_fqn, "AgentLoopManager") is BPMAgentLoopManagerTQ
     assert recipe_config.actor_rollout_ref.rollout.n == 1
-    assert recipe_config.trainer.total_epochs == 1  # caller overrides come last
+    assert recipe_config.trainer.total_epochs == 1
 
 
 @pytest.mark.parametrize(
     ("env", "message"),
-    [({"TEACHER_GPUS": "3"}, "multiple of TEACHER_TP"), ({"TOPK": "0"}, "TOPK must be a positive integer")],
+    [
+        ({"TRAIN_GPUS": "3", "STUDENT_TP": "2"}, "multiple of STUDENT_TP"),
+        ({"TEACHER_GPUS": "3", "TEACHER_TP": "2"}, "multiple of TEACHER_TP"),
+        ({"TOPK": "0"}, "TOPK must be a positive integer"),
+    ],
 )
 def test_recipe_rejects_bad_topology(tmp_path, env, message):
     result, argv = _launcher_argv(tmp_path, **env)
@@ -111,12 +131,36 @@ def test_npu_variant_adds_ascend_settings_on_top_of_the_recipe(tmp_path):
     result, argv = _launcher_argv(tmp_path, "trainer.total_epochs=1", launcher=NPU_LAUNCHER)
     assert result.returncode == 0, result.stderr
     config = _compose(argv)
-    vllm_omni = config.actor_rollout_ref.rollout.engine_kwargs.vllm_omni
-    assert vllm_omni.additional_config.weight_nz_mode == 0
-    assert vllm_omni.compilation_config.cudagraph_mode == "PIECEWISE"
+    student_vllm = config.actor_rollout_ref.rollout.engine_kwargs.vllm
+    assert student_vllm["additional_config"]["weight_nz_mode"] == 0
+    assert student_vllm["compilation_config"]["cudagraph_mode"] == "PIECEWISE"
+    assert config.actor_rollout_ref.rollout.logprobs_mode == "raw_logprobs"
     assert list(config.trainer.logger) == ["console", "tensorboard"]
     assert (config.trainer.n_gpus_per_node, config.distillation.n_gpus_per_node) == (8, 8)
     [teacher] = omega_conf_to_dataclass(config.distillation).teacher_models.values()
+    teacher_vllm = teacher.inference.engine_kwargs["vllm"]
     assert (teacher.inference.name, teacher.num_replicas) == ("vllm", 4)
-    assert build_omni_distillation_actor_loss(config).keywords["bpm_config"].beta == 0.0
+    assert teacher_vllm["additional_config"]["weight_nz_mode"] == 0
+    assert teacher_vllm["compilation_config"]["cudagraph_mode"] == "PIECEWISE"
+    assert teacher_vllm["max_logprobs"] == 128
+    assert build_omni_distillation_actor_loss(config).keywords["bpm_config"].beta == 0.5
     assert config.trainer.total_epochs == 1
+
+
+def test_mmk12_thinking_prompt_style_omits_duplicate_think_instruction():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "mmk12_data_process", REPO_ROOT / "examples/gspo_trainer/data_process/mmk12.py"
+    )
+    mmk12 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mmk12)
+
+    sample = {"question": "What is 1+1?", "answer": "2", "image": {"bytes": b"png"}}
+    instruct_prompt = mmk12.make_map_fn("train", prompt_style="instruct")(sample, 0)["prompt"][0]["content"]
+    thinking_prompt = mmk12.make_map_fn("train", prompt_style="thinking")(sample, 0)["prompt"][0]["content"]
+    assert "start with <think>" in instruct_prompt
+    assert "<think>" not in thinking_prompt
+    assert "<answer>" in thinking_prompt and "\\boxed{}" in thinking_prompt
+    with pytest.raises(ValueError, match="prompt_style"):
+        mmk12.make_map_fn("train", prompt_style="unknown")

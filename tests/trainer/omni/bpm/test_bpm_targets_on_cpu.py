@@ -142,6 +142,25 @@ def test_rows_needing_a_missing_realized_teacher_token_are_excluded(make_bridge,
     assert span.kinds[0] == RowKind.TEACHER_TOKEN_MISSING
 
 
+def test_boundary_fast_path_renormalizes_sums_above_one_and_handles_zero_prefix_mass(make_bridge):
+    bridge = make_bridge({1: "1", 2: "0", 3: "x"}, {11: "10", 12: "x"})
+    # Fast-path boundary row with rounded teacher probs summing to 1.02 > 1.0.
+    ids = np.array([[11, 12], [TEACHER_STOP, -1]], dtype=np.int64)
+    logprobs = np.array([[np.log(0.61), np.log(0.41)], [0.0, -np.inf]], dtype=np.float64)
+    alignment = align_sample(bridge, [3], [12], whitespace_mask="all")
+    targets = build_sample_targets(bridge, alignment, ids, logprobs)
+    cells, other = _row(targets, 0)
+    assert sum(cells.values()) == pytest.approx(1.0, abs=1e-6)
+    assert other == pytest.approx(0.0, abs=1e-6)
+
+    # Interior row whose realized teacher token is present in top-k but underflowed to -inf.
+    underflow_ids = np.array([[11, 12], [TEACHER_STOP, -1]], dtype=np.int64)
+    underflow_logprobs = np.array([[-np.inf, 0.0], [0.0, -np.inf]], dtype=np.float64)
+    interior_alignment = align_sample(bridge, [1, 2], [11], whitespace_mask="all")
+    interior_targets = build_sample_targets(bridge, interior_alignment, underflow_ids, underflow_logprobs)
+    assert interior_targets.kinds[1] == RowKind.TEACHER_TOKEN_MISSING
+
+
 def test_chain_does_not_cross_a_teacher_control_token(make_bridge, teacher_rows):
     # a teacher control token between "</" and "think" breaks the realized path
     bridge = make_bridge({1: "</think>", 2: "</"}, {11: "</", 12: "think", 13: ">"})

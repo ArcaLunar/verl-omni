@@ -160,6 +160,8 @@ class _TargetBuilder:
             student_id = self.bridge.longest_student_prefix(data[within:], max_len=remaining_len)
             if student_id >= 0:
                 target[student_id] = target.get(student_id, 0.0) + prob
+        if prefix_mass <= 0.0:
+            return None
         return {student_id: mass / prefix_mass for student_id, mass in target.items()}, prefix_mass
 
     def chain_mass(self, teacher_index: int, data: bytes) -> Optional[float]:
@@ -275,6 +277,9 @@ def build_sample_targets(
     if boundary_positions:
         teacher_rows = [alignment.teacher_rows[alignment.rows[p].teacher_index] for p in boundary_positions]
         merged_ids, merged_probs = builder.scatter_rows(teacher_rows)
+        row_sums = merged_probs.sum(axis=1)
+        scale = np.where(row_sums > 1.0, 1.0 / np.maximum(row_sums, 1.0), 1.0)
+        merged_probs = merged_probs * scale[:, None]
         targets.ids[boundary_positions, :topk] = merged_ids
         targets.probs[boundary_positions, :topk] = merged_probs
         targets.other[boundary_positions] = np.clip(1.0 - merged_probs.sum(axis=1), 0.0, 1.0)

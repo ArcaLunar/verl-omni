@@ -22,6 +22,7 @@ from verl_omni.trainer.omni.bpm.alignment import RowKind, align_sample
 from verl_omni.trainer.omni.bpm.teacher_request import (
     build_teacher_request,
     normalize_think_seam,
+    student_prompt_opens_think,
     student_response_text,
     teacher_response_rows,
 )
@@ -52,16 +53,29 @@ def _teacher_tokenizer() -> PreTrainedTokenizerFast:
 
 
 @pytest.mark.parametrize(
-    ("prompt", "response", "expected"),
+    ("prompt", "response", "student_prompt_opens", "expected"),
     [
-        ("<|assistant|><think>\n", "<think>\nhmm</think>4", "<|assistant|>"),
-        ("<|assistant|>", "hmm</think>4", "<|assistant|><think>\n"),
-        ("<|assistant|><think>\n", "hmm</think>4", "<|assistant|><think>\n"),
-        ("<|assistant|>", "4", "<|assistant|>"),
+        ("<|assistant|><think>\n", "<think>\nhmm</think>4", False, "<|assistant|>"),
+        ("<|assistant|>", "hmm</think>4", False, "<|assistant|><think>\n"),
+        ("<|assistant|>", "still thinking without closing", True, "<|assistant|><think>\n"),
+        ("<|assistant|><think>\n", "hmm</think>4", True, "<|assistant|><think>\n"),
+        ("<|assistant|>", "4", False, "<|assistant|>"),
     ],
 )
-def test_normalize_think_seam(prompt, response, expected):
-    assert normalize_think_seam(prompt, response) == expected
+def test_normalize_think_seam(prompt, response, student_prompt_opens, expected):
+    assert normalize_think_seam(prompt, response, student_prompt_opens=student_prompt_opens) == expected
+
+
+def test_student_prompt_opens_think_detects_open_tag_at_prompt_tail():
+    tokenizer = _teacher_tokenizer()
+    bridge = TokenizerBridge.from_tokenizers(tokenizer, tokenizer)
+    open_ids = tokenizer.encode("<|assistant|><think>\n", add_special_tokens=False)
+    closed_ids = tokenizer.encode("<|assistant|><think>\n\n</think>\n\n", add_special_tokens=False)
+    plain_ids = tokenizer.encode("<|assistant|>\n", add_special_tokens=False)
+    assert student_prompt_opens_think(bridge, open_ids)
+    assert not student_prompt_opens_think(bridge, closed_ids)
+    assert not student_prompt_opens_think(bridge, plain_ids)
+    assert not student_prompt_opens_think(bridge, [])
 
 
 def test_student_response_text_stops_at_stop_and_trims_cut_character(make_bridge):

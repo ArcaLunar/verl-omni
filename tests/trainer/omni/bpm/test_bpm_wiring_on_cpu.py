@@ -68,6 +68,8 @@ def test_actor_loss_builder_returns_the_bpm_loss():
         ("actor_rollout_ref.actor.loss_agg_mode", "seq-mean-token-mean", "token-mean"),
         ("distillation.distillation_loss.loss_max_clamp", 10.0, "clamped"),
         ("distillation.distillation_loss.use_policy_gradient", True, "supervised"),
+        ("actor_rollout_ref.model.use_fused_kernels", True, "use_fused_kernels"),
+        ("actor_rollout_ref.rollout.temperature", 0.7, "temperature"),
     ],
 )
 def test_actor_loss_builder_rejects_settings_that_change_the_objective(path, value, message):
@@ -89,7 +91,8 @@ def test_overridden_verl_contracts_are_unchanged():
     upstream = inspect.signature(AgentLoopWorker._compute_teacher_logprobs)
     ours = inspect.signature(agent_loop.BPMAgentLoopWorkerTQ.__ray_actor_class__._compute_teacher_logprobs)
     assert list(ours.parameters) == list(upstream.parameters)
-    assert list(inspect.signature(distillation_ppo_loss).parameters) == [
+    distill_params = list(inspect.signature(distillation_ppo_loss).parameters)
+    assert distill_params == [
         "config",
         "distillation_config",
         "model_output",
@@ -97,4 +100,9 @@ def test_overridden_verl_contracts_are_unchanged():
         "dp_group",
         "student_logits",
         "data_format",
+        "quant_align_size",
+        "cp_layout",
+        "local_cp_size",
     ]
+    bpm_params = [p for p in inspect.signature(bpm_distillation_ppo_loss).parameters if p != "bpm_config"]
+    assert bpm_params == distill_params

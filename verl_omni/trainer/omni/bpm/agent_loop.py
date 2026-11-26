@@ -38,7 +38,9 @@ from verl_omni.trainer.omni.bpm.alignment import RowKind, align_sample
 from verl_omni.trainer.omni.bpm.encoding import pack_targets
 from verl_omni.trainer.omni.bpm.targets import SampleTargets, build_sample_targets, target_width
 from verl_omni.trainer.omni.bpm.teacher_request import (
+    TeacherRequest,
     build_teacher_request,
+    student_prompt_opens_think,
     student_response_text,
     teacher_response_rows,
 )
@@ -69,6 +71,15 @@ def _as_messages(raw_prompt: Any) -> list[dict[str, Any]]:
     return list(raw_prompt)
 
 
+# Substrings that vLLM / verl's vLLM async server emit when a prefill exceeds max_model_len.
+_CONTEXT_OVERFLOW_MARKERS = ("maximum context length", "maximum model length", "max_model_len")
+
+
+def _is_context_overflow_error(exc: ValueError) -> bool:
+    message = str(exc).lower()
+    return any(marker in message for marker in _CONTEXT_OVERFLOW_MARKERS)
+
+
 class BPMTeacher:
     """Builds the packed BPM target of one sample from a cross-tokenizer teacher.
 
@@ -79,6 +90,7 @@ class BPMTeacher:
         client: Teacher inference client exposing ``generate``.
         bpm_config: BPM settings.
         topk: Teacher top-k log-probs per position.
+        teacher_max_model_len: Optional maximum context length of the teacher server.
     """
 
     def __init__(
@@ -90,6 +102,7 @@ class BPMTeacher:
         client,
         bpm_config: BPMConfig,
         topk: int,
+        teacher_max_model_len: Optional[int] = None,
     ):
         self.bridge = bridge
         self.teacher_tokenizer = teacher_tokenizer
@@ -98,6 +111,7 @@ class BPMTeacher:
         self.bpm_config = bpm_config
         self.topk = topk
         self.width = target_width(topk)
+        self.teacher_max_model_len = teacher_max_model_len
 
     async def packed_targets(
         self,
@@ -107,11 +121,15 @@ class BPMTeacher:
         multi_modal_data: Optional[dict[str, Any]],
     ):
         """Return ``(teacher_ids, teacher_logprobs)`` packed over the student sequence."""
-        targets = await self._targets(response_ids, raw_prompt, multi_modal_data or {})
+        targets = await self._targets(prompt_ids, response_ids, raw_prompt, multi_modal_data or {})
         return pack_targets(targets, prompt_len=len(prompt_ids))
 
     async def _targets(
-        self, response_ids: list[int], raw_prompt: Any, multi_modal_data: dict[str, Any]
+        self,
+        prompt_ids: list[int],
+        response_ids: list[int],
+        raw_prompt: Any,
+        multi_modal_data: dict[str, Any],
     ) -> SampleTargets:
         modalities = {_MODALITY_OF[key] for key, value in multi_modal_data.items() if key in _MODALITY_OF and value}
         if not modalities <= set(self.bpm_config.teacher_modalities):
@@ -127,15 +145,45 @@ class BPMTeacher:
             template_owner=self.teacher_processor,
             chat_template_kwargs=self.bpm_config.teacher_chat_template_kwargs,
             generation_suffix=self.bpm_config.teacher_generation_suffix,
+            student_prompt_opens=student_prompt_opens_think(self.bridge, prompt_ids),
         )
-        output = await self.client.generate(
-            request_id=uuid4().hex,
-            prompt_ids=request.teacher_ids,
-            sampling_params={"max_tokens": 1, "temperature": 1.0, "prompt_logprobs": self.topk},
-            image_data=multi_modal_data.get("images"),
-            video_data=multi_modal_data.get("videos"),
-            mm_processor_kwargs=self.bpm_config.teacher_mm_processor_kwargs or None,
-        )
+        if self.teacher_max_model_len is not None:
+            # Leave 1 token of headroom for max_tokens=1 plus the trailing stop token.
+            max_response_tokens = self.teacher_max_model_len - 2 - len(request.prompt_ids)
+            if max_response_tokens < 0:
+                logger.warning(
+                    "Skipping BPM teacher scoring: teacher prompt length %d exceeds max_model_len %d.",
+                    len(request.prompt_ids),
+                    self.teacher_max_model_len,
+                )
+                return _skipped_targets(len(response_ids), self.width, RowKind.UNSYNCED)
+            if len(request.response_ids) > max_response_tokens:
+                logger.warning(
+                    "Truncating BPM teacher response from %d to %d tokens to fit teacher max_model_len=%d.",
+                    len(request.response_ids),
+                    max_response_tokens,
+                    self.teacher_max_model_len,
+                )
+                request = TeacherRequest(
+                    prompt_ids=request.prompt_ids,
+                    response_ids=request.response_ids[:max_response_tokens],
+                    stop_id=request.stop_id,
+                )
+        try:
+            output = await self.client.generate(
+                request_id=uuid4().hex,
+                prompt_ids=request.teacher_ids,
+                sampling_params={"max_tokens": 1, "temperature": 1.0, "prompt_logprobs": self.topk},
+                image_data=multi_modal_data.get("images"),
+                video_data=multi_modal_data.get("videos"),
+                audio_data=multi_modal_data.get("audios"),
+                mm_processor_kwargs=self.bpm_config.teacher_mm_processor_kwargs or None,
+            )
+        except ValueError as exc:
+            if _is_context_overflow_error(exc):
+                logger.warning("Skipping BPM sample after teacher context overflow: %s", exc)
+                return _skipped_targets(len(response_ids), self.width, RowKind.UNSYNCED)
+            raise
         topk_ids, topk_logprobs = teacher_response_rows(
             output.extra_fields["prompt_ids"], output.extra_fields["prompt_logprobs"], len(request.response_ids)
         )
@@ -162,7 +210,12 @@ def _build_bpm_teacher(worker) -> BPMTeacher:
     teacher_key, teacher_config = next(iter(distillation_config.teacher_models.items()))
     bpm_config: BPMConfig = omega_conf_to_dataclass(worker.config.bpm)
     teacher_path = bpm_config.teacher_tokenizer_path or teacher_config.model_path
-    trust_remote_code = worker.config.actor_rollout_ref.model.get("trust_remote_code", False)
+    student_trust_remote_code = worker.config.actor_rollout_ref.model.get("trust_remote_code", False)
+    raw_teacher_cfg = worker.config.distillation.teacher_models.get(teacher_key, {})
+    trust_remote_code = raw_teacher_cfg.get(
+        "trust_remote_code",
+        teacher_config.inference.get("trust_remote_code", student_trust_remote_code),
+    )
     teacher_tokenizer = hf_tokenizer(teacher_path, trust_remote_code=trust_remote_code)
     teacher_processor = hf_processor(teacher_path, trust_remote_code=trust_remote_code)
     bridge = TokenizerBridge.from_tokenizers(
@@ -187,6 +240,7 @@ def _build_bpm_teacher(worker) -> BPMTeacher:
         client=worker.teacher_client[teacher_key],
         bpm_config=bpm_config,
         topk=distillation_config.distillation_loss.topk,
+        teacher_max_model_len=teacher_config.inference.max_model_len,
     )
 
 

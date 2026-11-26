@@ -1,6 +1,6 @@
 # Cross-Tokenizer On-Policy Distillation (BPM)
 
-Last updated: 11/04/2026.
+Last updated: 11/25/2026.
 
 ## Background
 
@@ -63,10 +63,13 @@ Distillation settings required by BPM:
 | `distillation.distillation_loss.use_policy_gradient` | `false` |
 | `distillation.distillation_loss.loss_max_clamp` | `null` |
 | `actor_rollout_ref.actor.loss_agg_mode` | `token-mean` |
+| `actor_rollout_ref.model.use_fused_kernels` | `false` |
+| `actor_rollout_ref.rollout.temperature` | `1.0` |
 | `+actor_rollout_ref.rollout.agent.agent_loop_manager_class` | `verl_omni.trainer.omni.bpm.agent_loop.BPMAgentLoopManagerTQ` |
 
-The actor-loss builder rejects runs that would change the objective (another
-`loss_agg_mode`, a loss clamp, or policy-gradient mode). Exactly one teacher is supported.
+The actor-loss builder rejects runs that would change or bypass the objective (another
+`loss_agg_mode`, a loss clamp, policy-gradient mode, fused kernels, or non-unit rollout
+temperature). Exactly one teacher is supported.
 
 A teacher outside the omni model registry (for example Qwen3.5-35B-A3B or Muse-Glimmer) runs
 on verl's native vLLM replica:
@@ -104,17 +107,18 @@ indentation.
 ## Metrics
 
 The actor logs `distillation/bpm_rows_<kind>`, the share of response tokens of each row
-kind, and `distillation/bpm_q_other`, the mean complement mass on trained rows. Compare the
-`one_to_one` / `one_to_n_*` / `n_to_one` / `m_to_n` shares with Table 6 of the paper;
-large `byte_mismatch`, `teacher_token_missing` or `unsupported_input` shares point at a
+kind, and `distillation/bpm_q_other`, the mean complement mass on content divergence rows
+(`one_to_one`, `one_to_n_*`, `n_to_one`, `m_to_n`). Compare the `one_to_one` /
+`one_to_n_*` / `n_to_one` / `m_to_n` shares with Table 6 of the paper; large
+`byte_mismatch`, `teacher_token_missing` or `unsupported_input` shares point at a
 tokenizer, top-k or data problem.
 
 ## Usage
 
 Recipe:
-[`examples/bpm_trainer/qwen3_omni/run_qwen3_omni_thinker_bpm_lora_mmk12_qwen3_5.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/bpm_trainer/README.md),
-Qwen3-Omni-30B-A3B-Instruct Thinker (LoRA) distilled from Qwen3.5-35B-A3B on MMK12,
-with an Ascend NPU variant (`..._npu.sh`).
+[`examples/bpm_trainer/qwen3_5/run_qwen3_5_0_8b_bpm_lora_mmk12_qwen3_vl_32b_thinking.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/bpm_trainer/README.md),
+Qwen3.5-0.8B (LoRA) distilled from Qwen3-VL-32B-Thinking on MMK12, with an Ascend NPU
+variant (`..._npu.sh`).
 
 Smoke: `tests/special_e2e/run_bpm_qwen3_omni_thinker_lora_smoke.sh` (GPU) and
 `run_bpm_qwen3_omni_thinker_lora_npu_smoke.sh` (Ascend NPU) build a tiny Qwen3-Omni student

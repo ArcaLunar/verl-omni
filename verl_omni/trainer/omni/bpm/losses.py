@@ -27,7 +27,7 @@ Divergence formulas follow the official BPM implementation
 """
 
 from functools import partial
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 import torch
 import torch.utils.checkpoint
@@ -154,7 +154,15 @@ def bpm_row_losses(
     return torch.cat(parts)
 
 
-def _split_teacher_fields(data: TensorDict, strategy: str, data_format: str) -> tuple[torch.Tensor, torch.Tensor]:
+def _split_teacher_fields(
+    data: TensorDict,
+    strategy: str,
+    data_format: str,
+    *,
+    quant_align_size: Optional[int] = None,
+    cp_layout: str = "zigzag",
+    local_cp_size: Optional[int] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Lay the packed teacher fields out like the student logits on this rank."""
     packed_ids, packed_probs = data["teacher_ids"], data["teacher_logprobs"]
     if strategy in _FSDP_STRATEGIES:
@@ -170,8 +178,17 @@ def _split_teacher_fields(data: TensorDict, strategy: str, data_format: str) -> 
 
         if parallel_state.get_tensor_model_parallel_world_size() > 1:
             raise NotImplementedError("BPM needs full-vocabulary student logits; use tensor_model_parallel_size=1.")
-        preprocess = preprocess_thd_engine if data_format == "thd" else preprocess_bshd_engine
-        return preprocess(packed_ids, pre_process=True)[0], preprocess(packed_probs, pre_process=True)[0]
+        if data_format == "thd":
+            thd_kwargs = dict(quant_align_size=quant_align_size, local_cp_size=local_cp_size, cp_layout=cp_layout)
+            return (
+                preprocess_thd_engine(packed_ids, pre_process=True, **thd_kwargs)[0],
+                preprocess_thd_engine(packed_probs, pre_process=True, **thd_kwargs)[0],
+            )
+        use_fp8_padding = quant_align_size is not None
+        return (
+            preprocess_bshd_engine(packed_ids, pre_process=True, use_fp8_padding=use_fp8_padding)[0],
+            preprocess_bshd_engine(packed_probs, pre_process=True, use_fp8_padding=use_fp8_padding)[0],
+        )
     raise NotImplementedError(f"BPM does not support actor strategy {strategy!r}.")
 
 
@@ -181,6 +198,10 @@ def bpm_logits_loss(
     data: TensorDict,
     student_logits: torch.Tensor,
     data_format: str,
+    *,
+    quant_align_size: Optional[int] = None,
+    cp_layout: str = "zigzag",
+    local_cp_size: Optional[int] = None,
 ) -> dict[str, torch.Tensor]:
     """Logits-processor stage: per-token BPM loss and diagnostics.
 
@@ -191,12 +212,22 @@ def bpm_logits_loss(
             :func:`verl_omni.trainer.omni.bpm.encoding.pack_targets`.
         student_logits: ``(B, T_local, V)`` student logits on this rank.
         data_format: ``"thd"`` or ``"bshd"`` (Megatron only).
+        quant_align_size: Low-precision packed-length alignment used by Megatron.
+        cp_layout: Context-parallel THD row layout used by Megatron.
+        local_cp_size: Dynamic context-parallel group size used by Megatron.
 
     Returns:
         dict[str, torch.Tensor]: ``(B, T_local)`` tensors ``distillation_losses``, ``bpm_row_kind``
         and ``bpm_q_other``.
     """
-    packed_ids, packed_probs = _split_teacher_fields(data, config.strategy, data_format)
+    packed_ids, packed_probs = _split_teacher_fields(
+        data,
+        config.strategy,
+        data_format,
+        quant_align_size=quant_align_size,
+        cp_layout=cp_layout,
+        local_cp_size=local_cp_size,
+    )
     if packed_ids.shape[:2] != student_logits.shape[:2]:
         raise ValueError(
             f"BPM targets {tuple(packed_ids.shape[:2])} do not match student logits {tuple(student_logits.shape[:2])}."
@@ -257,10 +288,22 @@ def bpm_distillation_ppo_loss(
     dp_group=None,
     student_logits: torch.Tensor = None,
     data_format: str = "thd",
+    quant_align_size: Optional[int] = None,
+    cp_layout: str = "zigzag",
+    local_cp_size: Optional[int] = None,
 ):
     """Actor loss for ``loss_mode=bpm``: BPM in the logits processor, verl's distillation loss after."""
     if student_logits is not None:
-        return bpm_logits_loss(config, bpm_config, data, student_logits, data_format)
+        return bpm_logits_loss(
+            config,
+            bpm_config,
+            data,
+            student_logits,
+            data_format,
+            quant_align_size=quant_align_size,
+            cp_layout=cp_layout,
+            local_cp_size=local_cp_size,
+        )
     return distillation_ppo_loss(config, distillation_config, model_output, data, dp_group)
 
 
@@ -269,7 +312,7 @@ def build_bpm_actor_loss(config) -> Callable:
     """Build the actor loss for ``loss_mode=bpm`` from the full trainer config.
 
     Raises:
-        ValueError: If the run would normalize or clamp the loss differently from the paper.
+        ValueError: If the run would normalize, scale, clamp, or bypass the BPM objective.
     """
     actor_config: ActorConfig = omega_conf_to_dataclass(config.actor_rollout_ref.actor)
     distillation_config: DistillationConfig = omega_conf_to_dataclass(config.distillation)
@@ -284,6 +327,14 @@ def build_bpm_actor_loss(config) -> Callable:
         raise ValueError("BPM losses must not be clamped; set distillation.distillation_loss.loss_max_clamp=null.")
     if loss_config.use_policy_gradient:
         raise ValueError("BPM is a supervised loss; set distillation.distillation_loss.use_policy_gradient=false.")
+    if config.actor_rollout_ref.model.get("use_fused_kernels", False):
+        raise ValueError("BPM requires full student logits; set actor_rollout_ref.model.use_fused_kernels=false.")
+    rollout_temperature = config.actor_rollout_ref.rollout.get("temperature", 1.0)
+    if rollout_temperature != 1.0:
+        raise ValueError(
+            "BPM scores teacher prompt_logprobs at temperature 1.0 while the actor divides student logits by "
+            f"actor_rollout_ref.rollout.temperature; set it to 1.0, got {rollout_temperature!r}."
+        )
     return partial(
         bpm_distillation_ppo_loss,
         config=actor_config,

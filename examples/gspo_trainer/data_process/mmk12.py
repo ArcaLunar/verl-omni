@@ -59,6 +59,20 @@ INSTRUCTION = (
     "with <think> and end with </answer>."
 )
 
+# Format instruction for native-thinking models (e.g. Qwen3.5 / Qwen3-VL-Thinking) whose
+# chat template already pre-fills <think>\n: avoids instructing a duplicate opening <think>
+# while keeping <answer>\boxed{}</answer> for mmk12_reward extraction.
+THINKING_INSTRUCTION = (
+    "Solve the problem step by step, then provide the final answer wrapped using "
+    "the \\boxed{} command inside <answer></answer> tags, e.g. "
+    "<answer>$\\boxed{2}$</answer>."
+)
+
+PROMPT_INSTRUCTIONS = {
+    "instruct": INSTRUCTION,
+    "thinking": THINKING_INSTRUCTION,
+}
+
 USER_PROMPT_TEMPLATE = "<image>\n{instruction}\n\n{question}"
 
 _OPTION_LINE_RE = re.compile(r"^\s*([A-E])[.)、]\s*(.+?)\s*$", re.MULTILINE)
@@ -135,8 +149,11 @@ def make_keep_fn(verify_images: bool):
     return keep
 
 
-def make_map_fn(split: str):
+def make_map_fn(split: str, prompt_style: str = "instruct"):
     """Return a ``.map()`` function that builds one verl RL row per example."""
+    if prompt_style not in PROMPT_INSTRUCTIONS:
+        raise ValueError(f"Unsupported prompt_style={prompt_style!r}; must be one of {sorted(PROMPT_INSTRUCTIONS)}.")
+    instruction = PROMPT_INSTRUCTIONS[prompt_style]
 
     def process_fn(example, idx):
         question = str(example.get("question") or "").strip()
@@ -146,7 +163,7 @@ def make_map_fn(split: str):
         return {
             "data_source": DATA_SOURCE,
             "prompt": [
-                {"role": "user", "content": USER_PROMPT_TEMPLATE.format(instruction=INSTRUCTION, question=question)},
+                {"role": "user", "content": USER_PROMPT_TEMPLATE.format(instruction=instruction, question=question)},
             ],
             "images": [normalize_image(image_field)],
             "ability": ABILITY,
@@ -177,6 +194,13 @@ if __name__ == "__main__":
         "--local_save_dir", default="~/data/mmk12", help="The save directory for the preprocessed dataset."
     )
     parser.add_argument("--no_verify_images", action="store_true", help="Skip PIL verify of image bytes.")
+    parser.add_argument(
+        "--prompt_style",
+        choices=tuple(PROMPT_INSTRUCTIONS),
+        default="instruct",
+        help="Prompt instruction style: 'instruct' (asks for <think>...</think><answer>) or "
+        "'thinking' (for native-thinking chat templates that already pre-fill <think>).",
+    )
     args = parser.parse_args()
 
     local_dataset_path = args.local_dataset_path
@@ -203,7 +227,7 @@ if __name__ == "__main__":
         n_input = len(split_dataset)
         split_dataset = split_dataset.filter(make_keep_fn(verify_images), num_proc=8)
         split_dataset = split_dataset.map(
-            function=make_map_fn(split),
+            function=make_map_fn(split, prompt_style=args.prompt_style),
             with_indices=True,
             num_proc=8,
             remove_columns=split_dataset.column_names,
