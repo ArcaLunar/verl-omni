@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from verl.workers.rollout.base import _ROLLOUT_REGISTRY
+from verl.workers.rollout.replica import RolloutReplicaRegistry
 
 # The subclass remaps SP replica/IPC ranks and checks IPC replies while
 # inheriting verl's ServerAdapter weight sender and server-handle setup,
@@ -19,6 +20,20 @@ from verl.workers.rollout.base import _ROLLOUT_REGISTRY
 _ROLLOUT_REGISTRY[("vllm_omni", "async")] = (
     "verl_omni.workers.rollout.vllm_rollout.vllm_omni_async_server.vLLMOmniServerAdapter"
 )
+
+
+def _load_native_vllm_replica():
+    """Load verl-omni's native vLLM replica (omni-model-config aware)."""
+    from verl_omni.workers.rollout.vllm_rollout.vllm_native_async_server import NativeVLLMReplica
+
+    return NativeVLLMReplica
+
+
+# verl's native vLLM http server casts the rollout model config to
+# ``HFModelConfig``, which rejects the ``OmniModelConfig`` the omni trainer sends.
+# Route the plain "vllm" name through our subclass; it defers to verl's behavior
+# for non-omni configs (e.g. the distillation teacher's HFModelConfig).
+RolloutReplicaRegistry.register("vllm", _load_native_vllm_replica)
 
 
 def get_rollout_sequence_parallel_size(config) -> int:
