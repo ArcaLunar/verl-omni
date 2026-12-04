@@ -31,6 +31,12 @@ from verl_omni.trainer.omni.omni_algos import build_omni_distillation_actor_loss
 REPO_ROOT = Path(__file__).parents[4]
 LAUNCHER = REPO_ROOT / "examples/bpm_trainer/qwen3_5/run_qwen3_5_0_8b_bpm_lora_mmk12_qwen3_vl_32b_thinking.sh"
 NPU_LAUNCHER = REPO_ROOT / "examples/bpm_trainer/qwen3_5/run_qwen3_5_0_8b_bpm_lora_mmk12_qwen3_vl_32b_thinking_npu.sh"
+VISULOGIC_LAUNCHER = (
+    REPO_ROOT / "examples/bpm_trainer/qwen3_5/run_qwen3_5_4b_bpm_lora_visulogic_qwen3_vl_32b_thinking.sh"
+)
+VISULOGIC_NPU_LAUNCHER = (
+    REPO_ROOT / "examples/bpm_trainer/qwen3_5/run_qwen3_5_4b_bpm_lora_visulogic_qwen3_vl_32b_thinking_npu.sh"
+)
 
 
 def _launcher_argv(tmp_path, *extra, launcher=LAUNCHER, **env_overrides):
@@ -164,3 +170,65 @@ def test_mmk12_thinking_prompt_style_omits_duplicate_think_instruction():
     assert "<answer>" in thinking_prompt and "\\boxed{}" in thinking_prompt
     with pytest.raises(ValueError, match="prompt_style"):
         mmk12.make_map_fn("train", prompt_style="unknown")
+
+
+@pytest.mark.parametrize("launcher", [VISULOGIC_LAUNCHER, VISULOGIC_NPU_LAUNCHER])
+def test_visulogic_recipe_combines_task_rewards_with_cross_tokenizer_distillation(tmp_path, launcher):
+    result, argv = _launcher_argv(
+        tmp_path, launcher=launcher, STUDENT_PATH="", TEACHER_PATH="", TRAIN_FILE="", VAL_FILE=""
+    )
+    assert result.returncode == 0, result.stderr
+    config = _compose(argv)
+    assert config.actor_rollout_ref.model.path == "Qwen/Qwen3.5-4B"
+    assert config.data.train_files.endswith("/data/visulogic/train.parquet")
+    assert config.data.val_files.endswith("/data/visulogic/val.parquet")
+    assert config.actor_rollout_ref.rollout.n == 4
+    assert config.distillation.distillation_loss.use_task_rewards is True
+    assert config.distillation.distillation_loss.use_policy_gradient is False
+    assert config.distillation.distillation_loss.distillation_loss_coef == 1.0
+    assert config.reward.custom_reward_function.path.endswith("/visulogic_reward.py")
+    assert config.trainer.val_before_train is True
+    assert "qwen3_5_4b_lora_visulogic" in config.trainer.experiment_name
+    [teacher] = omega_conf_to_dataclass(config.distillation).teacher_models.values()
+    assert type(teacher) is DistillationTeacherModelConfig
+    assert teacher.model_path == "Qwen/Qwen3-VL-32B-Thinking"
+    assert teacher.inference.name == "vllm"
+    loss = build_omni_distillation_actor_loss(config)
+    assert loss.keywords["distillation_config"].distillation_loss.use_task_rewards is True
+    assert loss.keywords["bpm_config"].teacher_chat_template_kwargs == {"enable_thinking": True}
+
+
+def test_visulogic_recipe_preserves_paths_and_last_caller_override(tmp_path):
+    result, argv = _launcher_argv(
+        tmp_path,
+        "actor_rollout_ref.rollout.n=1",
+        "distillation.distillation_loss.use_task_rewards=false",
+        launcher=VISULOGIC_LAUNCHER,
+        STUDENT_PATH="/models/student with spaces",
+        TEACHER_PATH="/models/teacher with spaces",
+        TRAIN_FILE="/data/visual logic/train.parquet",
+        VAL_FILE="/data/visual logic/val.parquet",
+    )
+    assert result.returncode == 0, result.stderr
+    config = _compose(argv)
+    assert config.actor_rollout_ref.model.path == "/models/student with spaces"
+    assert config.distillation.teacher_models.teacher_model.model_path == "/models/teacher with spaces"
+    assert config.data.train_files == "/data/visual logic/train.parquet"
+    assert config.data.val_files == "/data/visual logic/val.parquet"
+    assert config.actor_rollout_ref.rollout.n == 1
+    assert config.distillation.distillation_loss.use_task_rewards is False
+
+
+def test_visulogic_recipe_propagates_trainer_failure(tmp_path):
+    stub_dir = tmp_path / "bin"
+    stub_dir.mkdir()
+    stub = stub_dir / "python3"
+    stub.write_text("#!/usr/bin/env bash\nexit 37\n")
+    stub.chmod(0o755)
+    result = subprocess.run(
+        ["bash", str(VISULOGIC_NPU_LAUNCHER)],
+        env={**os.environ, "PATH": f"{stub_dir}:{os.environ['PATH']}"},
+        cwd=REPO_ROOT,
+        capture_output=True,
+    )
+    assert result.returncode == 37

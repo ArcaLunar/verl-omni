@@ -1,6 +1,6 @@
 # Cross-Tokenizer On-Policy Distillation (BPM) Recipes
 
-Last updated: 11/25/2026
+Last updated: 12/04/2026
 
 Recipes for [BPM](https://github.com/verl-project/verl-omni/blob/main/docs/algo/bpm.md): on-policy distillation from a teacher whose
 tokenizer differs from the student's. The student samples its own responses; the teacher
@@ -11,6 +11,87 @@ distribution is mapped onto the student vocabulary by byte-prefix marginalizatio
 | --- | --- | --- | --- |
 | MMK12 LoRA, pure distillation | Qwen3.5-0.8B / Qwen3-VL-32B-Thinking | GPU | [run_qwen3_5_0_8b_bpm_lora_mmk12_qwen3_vl_32b_thinking.sh](https://github.com/verl-project/verl-omni/blob/main/examples/bpm_trainer/qwen3_5/run_qwen3_5_0_8b_bpm_lora_mmk12_qwen3_vl_32b_thinking.sh) |
 | MMK12 LoRA, pure distillation | same | Ascend NPU | [run_qwen3_5_0_8b_bpm_lora_mmk12_qwen3_vl_32b_thinking_npu.sh](https://github.com/verl-project/verl-omni/blob/main/examples/bpm_trainer/qwen3_5/run_qwen3_5_0_8b_bpm_lora_mmk12_qwen3_vl_32b_thinking_npu.sh) |
+| VisuLogic LoRA, GRPO + BPM | Qwen3.5-4B / Qwen3-VL-32B-Thinking | GPU | [GPU launcher](qwen3_5/run_qwen3_5_4b_bpm_lora_visulogic_qwen3_vl_32b_thinking.sh) |
+| VisuLogic LoRA, GRPO + BPM | same | Ascend NPU | [NPU launcher](qwen3_5/run_qwen3_5_4b_bpm_lora_visulogic_qwen3_vl_32b_thinking_npu.sh) |
+
+## Qwen3.5-4B from Qwen3-VL-32B-Thinking on VisuLogic
+
+These launchers reuse the MMK12 BPM recipe below, replacing the student, data and
+reward. They combine GRPO task rewards (`rollout.n=4`, `use_task_rewards=true`)
+with a supervised BPM loss (`use_policy_gradient=false`, `distillation_loss_coef=1.0`).
+Here `use_policy_gradient` controls how the **distillation** term is applied; task
+rewards still drive the GRPO policy loss. Both models use native vLLM with thinking
+enabled. The teacher scores the student's sampled responses; it does not generate
+reference solutions. BPM handles the models' different tokenizers.
+
+Use the official [VisuLogic-Train](https://huggingface.co/datasets/VisuLogic/VisuLogic-Train)
+release (Apache-2.0). Download one annotation format and the images:
+
+```bash
+hf download VisuLogic/VisuLogic-Train \
+    visulogic_train_qwen.jsonl images.zip \
+    --repo-type dataset --local-dir ~/data/visulogic_raw
+
+python examples/bpm_trainer/data_process/visulogic.py \
+    --local_dataset_path ~/data/visulogic_raw \
+    --local_save_dir ~/data/visulogic --val_size 256 --seed 42
+```
+
+The converter reads `images.zip` directly (or an extracted `images/` directory),
+checks image decoding and rejects duplicate IDs. Rephrased questions with identical
+image bytes and the same answer are deduplicated before splitting; conflicting
+answers fail conversion. The converter writes self-contained image-byte parquet files
+and `split_manifest.json` with the annotation checksum, retained IDs and dropped IDs.
+The checked release has 4,296 rows but only 3,235 unique images, giving 2,979 training
+and 256 validation rows with the defaults. No source chat messages
+or reference solutions are included in prompts. The separate 1,000-question
+[VisuLogic benchmark](https://huggingface.co/datasets/VisuLogic/VisuLogic) is not used
+for training or validation; reserve it for final evaluation.
+
+The task scorer accepts exactly one final `<answer>A</answer>` (A-D), ignores the
+thinking section and gives binary correctness reward. Missing, ambiguous or invalid
+answers earn zero; correct formatting alone earns zero. This scorer needs no
+`math-verify` or external judge. `accuracy` and `valid_answer` are logged separately.
+
+Run from the repository root in the installed GPU or Ascend environment. Additional
+runtime dependencies are `qwen-vl-utils` and the Qwen3.5 Gated-DeltaNet kernels
+(`flash-linear-attention` and `causal-conv1d` on GPU; use the corresponding Ascend
+stack on NPU). Data conversion needs `datasets`, `pyarrow` and Pillow.
+
+```bash
+# GPU: 4 student GPUs + 4 teacher GPUs on one node.
+bash examples/bpm_trainer/qwen3_5/run_qwen3_5_4b_bpm_lora_visulogic_qwen3_vl_32b_thinking.sh
+
+# Ascend: defaults to 8 student NPUs + 8 teacher NPUs on one node.
+# For an 8-NPU node, explicitly allocate 4 + 4.
+TRAIN_GPUS=4 TEACHER_GPUS=4 \
+    bash examples/bpm_trainer/qwen3_5/run_qwen3_5_4b_bpm_lora_visulogic_qwen3_vl_32b_thinking_npu.sh
+```
+
+`STUDENT_PATH` defaults to `Qwen/Qwen3.5-4B`, `TEACHER_PATH` to
+`Qwen/Qwen3-VL-32B-Thinking`, and `TRAIN_FILE` / `VAL_FILE` to
+`~/data/visulogic/{train,val}.parquet`. Local checkpoints and all environment knobs
+listed below are supported. Validation runs before training. Checkpoints use the
+VisuLogic experiment name rather than the MMK12 experiment directory. The resource
+layouts are starting configurations, not verified memory requirements for these
+full-size models; adjust batch sizes, sequence lengths and parallelism for your hardware.
+
+Command-line Hydra overrides come last. For a short first run, append:
+
+```bash
+    data.train_batch_size=8 actor_rollout_ref.actor.ppo_mini_batch_size=8 \
+    trainer.total_training_steps=1 trainer.save_freq=-1 \
+    trainer.logger='["console"]'
+```
+
+To run pure BPM instead, append
+`distillation.distillation_loss.use_task_rewards=false actor_rollout_ref.rollout.n=1`.
+To change the teacher/task balance, set
+`distillation.distillation_loss.distillation_loss_coef=<weight>`.
+
+CPU coverage checks parquet/image round trips, split isolation, answer leakage,
+reward parsing and both launchers' Hydra composition. Full-model GPU/NPU training
+and convergence remain unvalidated.
 
 ## Qwen3.5-0.8B from Qwen3-VL-32B-Thinking on MMK12
 
