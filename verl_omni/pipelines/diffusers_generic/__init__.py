@@ -12,8 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared MiniMax H3 token-ID-native agent loop."""
+from .pipeline import (
+    DiffusersRolloutPipeline,
+    FluxDanceGRPODiffusersPipelineWithLogProb,
+    QwenImageDiffusersPipelineWithLogProb,
+    StableDiffusion3DiffusersPipelineWithLogProb,
+)
+from .scheduler import RolloutState, TrajectoryScheduler
 
-from verl_omni.pipelines.minimax_h3_diffusion_nft.agent_loop import MiniMaxH3DiffusionSingleTurnAgentLoop
-
-__all__ = ["MiniMaxH3DiffusionSingleTurnAgentLoop"]
+__all__ = [
+    "DiffusersRolloutPipeline",
+    "FluxDanceGRPODiffusersPipelineWithLogProb",
+    "QwenImageDiffusersPipelineWithLogProb",
+    "RolloutState",
+    "StableDiffusion3DiffusersPipelineWithLogProb",
+    "TrajectoryScheduler",
+]
