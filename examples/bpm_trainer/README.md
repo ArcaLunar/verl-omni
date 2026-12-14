@@ -1,6 +1,6 @@
 # Cross-Tokenizer On-Policy Distillation (BPM) Recipes
 
-Last updated: 12/04/2026
+Last updated: 12/14/2026
 
 Recipes for [BPM](https://github.com/verl-project/verl-omni/blob/main/docs/algo/bpm.md): on-policy distillation from a teacher whose
 tokenizer differs from the student's. The student samples its own responses; the teacher
@@ -11,87 +11,52 @@ distribution is mapped onto the student vocabulary by byte-prefix marginalizatio
 | --- | --- | --- | --- |
 | MMK12 LoRA, pure distillation | Qwen3.5-0.8B / Qwen3-VL-32B-Thinking | GPU | [run_qwen3_5_0_8b_bpm_lora_mmk12_qwen3_vl_32b_thinking.sh](https://github.com/verl-project/verl-omni/blob/main/examples/bpm_trainer/qwen3_5/run_qwen3_5_0_8b_bpm_lora_mmk12_qwen3_vl_32b_thinking.sh) |
 | MMK12 LoRA, pure distillation | same | Ascend NPU | [run_qwen3_5_0_8b_bpm_lora_mmk12_qwen3_vl_32b_thinking_npu.sh](https://github.com/verl-project/verl-omni/blob/main/examples/bpm_trainer/qwen3_5/run_qwen3_5_0_8b_bpm_lora_mmk12_qwen3_vl_32b_thinking_npu.sh) |
-| VisuLogic LoRA, GRPO + BPM | Qwen3.5-4B / Qwen3-VL-32B-Thinking | GPU | [GPU launcher](qwen3_5/run_qwen3_5_4b_bpm_lora_visulogic_qwen3_vl_32b_thinking.sh) |
-| VisuLogic LoRA, GRPO + BPM | same | Ascend NPU | [NPU launcher](qwen3_5/run_qwen3_5_4b_bpm_lora_visulogic_qwen3_vl_32b_thinking_npu.sh) |
+| MathVision LoRA, GRPO + BPM | R1-OneVision-7B / Qwen3.5-9B | GPU | [GPU launcher](r1_onevision/run_r1_onevision_7b_bpm_lora_mathvision_qwen3_5_9b.sh) |
+| MathVision LoRA, GRPO + BPM | same | Ascend NPU | [NPU launcher](r1_onevision/run_r1_onevision_7b_bpm_lora_mathvision_qwen3_5_9b_npu.sh) |
 
-## Qwen3.5-4B from Qwen3-VL-32B-Thinking on VisuLogic
+## R1-OneVision-7B from Qwen3.5-9B on MathVision
 
-These launchers reuse the MMK12 BPM recipe below, replacing the student, data and
-reward. They combine GRPO task rewards (`rollout.n=4`, `use_task_rewards=true`)
-with a supervised BPM loss (`use_policy_gradient=false`, `distillation_loss_coef=1.0`).
-Here `use_policy_gradient` controls how the **distillation** term is applied; task
-rewards still drive the GRPO policy loss. Both models use native vLLM with thinking
-enabled. The teacher scores the student's sampled responses; it does not generate
-reference solutions. BPM handles the models' different tokenizers.
+The LoRA student generates four responses per problem. GRPO uses the existing math
+scorer for option letters and mathematical answers, with format reward set to zero.
+BPM uses a supervised distillation loss with coefficient 1.0. Both roles use native
+vLLM.
 
-Use the official [VisuLogic-Train](https://huggingface.co/datasets/VisuLogic/VisuLogic-Train)
-release (Apache-2.0). Download one annotation format and the images:
+[R1-OneVision-7B's Qwen2.5-VL chat template](https://huggingface.co/Fancy-MLLM/R1-Onevision-7B/blob/main/chat_template.json)
+ends at the assistant header. The dataset prompt asks the student to reason step by
+step inside `<think></think>` and put its boxed answer in `<answer></answer>`.
+The [Qwen3.5-9B teacher](https://huggingface.co/Qwen/Qwen3.5-9B/blob/main/chat_template.jinja)
+explicitly receives `enable_thinking=true` and pre-fills `<think>\n` when re-rendering
+the prompt for scoring. BPM removes a duplicate opening tag at the prompt/response
+boundary if the student generates one.
 
-```bash
-hf download VisuLogic/VisuLogic-Train \
-    visulogic_train_qwen.jsonl images.zip \
-    --repo-type dataset --local-dir ~/data/visulogic_raw
+[MathVision](https://huggingface.co/datasets/MathLLMs/MathVision) publishes `test`
+and its `testmini` subset. The converter uses `testmini` for validation and the
+remaining `test` IDs for training. This split is for the training example. Training
+on the full-test complement makes the full test set unsuitable for benchmark reporting.
+The parquet files embed the original images and keep answers in reward metadata.
 
-python examples/bpm_trainer/data_process/visulogic.py \
-    --local_dataset_path ~/data/visulogic_raw \
-    --local_save_dir ~/data/visulogic --val_size 256 --seed 42
-```
-
-The converter reads `images.zip` directly (or an extracted `images/` directory),
-checks image decoding and rejects duplicate IDs. Rephrased questions with identical
-image bytes and the same answer are deduplicated before splitting; conflicting
-answers fail conversion. The converter writes self-contained image-byte parquet files
-and `split_manifest.json` with the annotation checksum, retained IDs and dropped IDs.
-The checked release has 4,296 rows but only 3,235 unique images, giving 2,979 training
-and 256 validation rows with the defaults. No source chat messages
-or reference solutions are included in prompts. The separate 1,000-question
-[VisuLogic benchmark](https://huggingface.co/datasets/VisuLogic/VisuLogic) is not used
-for training or validation; reserve it for final evaluation.
-
-The task scorer accepts exactly one final `<answer>A</answer>` (A-D), ignores the
-thinking section and gives binary correctness reward. Missing, ambiguous or invalid
-answers earn zero; correct formatting alone earns zero. This scorer needs no
-`math-verify` or external judge. `accuracy` and `valid_answer` are logged separately.
-
-Run from the repository root in the installed GPU or Ascend environment. Additional
-runtime dependencies are `qwen-vl-utils` and the Qwen3.5 Gated-DeltaNet kernels
-(`flash-linear-attention` and `causal-conv1d` on GPU; use the corresponding Ascend
-stack on NPU). Data conversion needs `datasets`, `pyarrow` and Pillow.
+Run from the repository root in the installed GPU or Ascend environment. Data
+conversion uses `datasets` and `pyarrow`. Training uses `math-verify`,
+`qwen-vl-utils` and a vLLM build with Qwen3.5 support. Use the Qwen3.5
+Gated-DeltaNet kernels for your platform, including `flash-linear-attention`
+and `causal-conv1d` on GPU or the corresponding vLLM-Ascend stack on NPU.
 
 ```bash
-# GPU: 4 student GPUs + 4 teacher GPUs on one node.
-bash examples/bpm_trainer/qwen3_5/run_qwen3_5_4b_bpm_lora_visulogic_qwen3_vl_32b_thinking.sh
+python examples/bpm_trainer/data_process/mathvision.py
 
-# Ascend: defaults to 8 student NPUs + 8 teacher NPUs on one node.
-# For an 8-NPU node, explicitly allocate 4 + 4.
-TRAIN_GPUS=4 TEACHER_GPUS=4 \
-    bash examples/bpm_trainer/qwen3_5/run_qwen3_5_4b_bpm_lora_visulogic_qwen3_vl_32b_thinking_npu.sh
+# GPU, 4 student devices + 4 teacher devices by default.
+bash examples/bpm_trainer/r1_onevision/run_r1_onevision_7b_bpm_lora_mathvision_qwen3_5_9b.sh
+
+# Ascend NPU, 8 student devices + 8 teacher devices by default.
+bash examples/bpm_trainer/r1_onevision/run_r1_onevision_7b_bpm_lora_mathvision_qwen3_5_9b_npu.sh
 ```
 
-`STUDENT_PATH` defaults to `Qwen/Qwen3.5-4B`, `TEACHER_PATH` to
-`Qwen/Qwen3-VL-32B-Thinking`, and `TRAIN_FILE` / `VAL_FILE` to
-`~/data/visulogic/{train,val}.parquet`. Local checkpoints and all environment knobs
-listed below are supported. Validation runs before training. Checkpoints use the
-VisuLogic experiment name rather than the MMK12 experiment directory. The resource
-layouts are starting configurations, not verified memory requirements for these
-full-size models; adjust batch sizes, sequence lengths and parallelism for your hardware.
-
-Command-line Hydra overrides come last. For a short first run, append:
-
-```bash
-    data.train_batch_size=8 actor_rollout_ref.actor.ppo_mini_batch_size=8 \
-    trainer.total_training_steps=1 trainer.save_freq=-1 \
-    trainer.logger='["console"]'
-```
-
-To run pure BPM instead, append
-`distillation.distillation_loss.use_task_rewards=false actor_rollout_ref.rollout.n=1`.
-To change the teacher/task balance, set
-`distillation.distillation_loss.distillation_loss_coef=<weight>`.
-
-CPU coverage checks parquet/image round trips, split isolation, answer leakage,
-reward parsing and both launchers' Hydra composition. Full-model GPU/NPU training
-and convergence remain unvalidated.
+Use `--local_dataset_path` with a local MathVision dataset snapshot. The launchers
+default to `~/data/mathvision/{train,val}.parquet`, `Fancy-MLLM/R1-Onevision-7B`
+and `Qwen/Qwen3.5-9B`. Set `TRAIN_FILE`, `VAL_FILE`, `STUDENT_PATH` and
+`TEACHER_PATH` to override them. Set `TRAIN_GPUS=4 TEACHER_GPUS=4` for an 8-NPU
+node. The student rollout defaults to TP=1 and the teacher to TP=2.
+Hydra overrides passed as arguments take precedence over recipe defaults.
 
 ## Qwen3.5-0.8B from Qwen3-VL-32B-Thinking on MMK12
 
@@ -167,7 +132,7 @@ their distributions across the differing segmentations.
 
 ## Validation
 
-- CPU: `tests/trainer/omni/bpm/test_bpm_recipe_on_cpu.py` composes both launchers'
+- CPU: `tests/trainer/omni/bpm/test_bpm_recipe_on_cpu.py` composes the GPU and NPU launchers'
   overrides and checks the teacher, student, thinking kwargs, loss, and agent-loop wiring.
 - Smoke on 3 devices with a tiny random student and a tiny random Qwen3.5-MoE teacher:
   `tests/special_e2e/run_bpm_qwen3_omni_thinker_lora_smoke.sh` (GPU) and

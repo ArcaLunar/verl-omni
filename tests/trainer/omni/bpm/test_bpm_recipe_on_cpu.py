@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The Qwen3.5-0.8B / Qwen3-VL-32B-Thinking BPM recipe composes into a valid config."""
+"""Check the BPM example launchers and their composed trainer configurations."""
 
 import os
 import subprocess
@@ -31,12 +31,9 @@ from verl_omni.trainer.omni.omni_algos import build_omni_distillation_actor_loss
 REPO_ROOT = Path(__file__).parents[4]
 LAUNCHER = REPO_ROOT / "examples/bpm_trainer/qwen3_5/run_qwen3_5_0_8b_bpm_lora_mmk12_qwen3_vl_32b_thinking.sh"
 NPU_LAUNCHER = REPO_ROOT / "examples/bpm_trainer/qwen3_5/run_qwen3_5_0_8b_bpm_lora_mmk12_qwen3_vl_32b_thinking_npu.sh"
-VISULOGIC_LAUNCHER = (
-    REPO_ROOT / "examples/bpm_trainer/qwen3_5/run_qwen3_5_4b_bpm_lora_visulogic_qwen3_vl_32b_thinking.sh"
-)
-VISULOGIC_NPU_LAUNCHER = (
-    REPO_ROOT / "examples/bpm_trainer/qwen3_5/run_qwen3_5_4b_bpm_lora_visulogic_qwen3_vl_32b_thinking_npu.sh"
-)
+MATHVISION_DIR = REPO_ROOT / "examples/bpm_trainer/r1_onevision"
+MATHVISION_LAUNCHER = MATHVISION_DIR / "run_r1_onevision_7b_bpm_lora_mathvision_qwen3_5_9b.sh"
+MATHVISION_NPU_LAUNCHER = MATHVISION_DIR / "run_r1_onevision_7b_bpm_lora_mathvision_qwen3_5_9b_npu.sh"
 
 
 def _launcher_argv(tmp_path, *extra, launcher=LAUNCHER, **env_overrides):
@@ -172,61 +169,77 @@ def test_mmk12_thinking_prompt_style_omits_duplicate_think_instruction():
         mmk12.make_map_fn("train", prompt_style="unknown")
 
 
-@pytest.mark.parametrize("launcher", [VISULOGIC_LAUNCHER, VISULOGIC_NPU_LAUNCHER])
-def test_visulogic_recipe_combines_task_rewards_with_cross_tokenizer_distillation(tmp_path, launcher):
+@pytest.mark.parametrize("launcher", [MATHVISION_LAUNCHER, MATHVISION_NPU_LAUNCHER])
+def test_mathvision_recipe_combines_task_rewards_with_cross_tokenizer_distillation(tmp_path, launcher):
     result, argv = _launcher_argv(
-        tmp_path, launcher=launcher, STUDENT_PATH="", TEACHER_PATH="", TRAIN_FILE="", VAL_FILE=""
+        tmp_path,
+        launcher=launcher,
+        STUDENT_PATH="",
+        TEACHER_PATH="",
+        TRAIN_FILE="",
+        VAL_FILE="",
+        TRAIN_GPUS="",
+        TEACHER_GPUS="",
+        LORA_TARGET_MODULES="",
     )
     assert result.returncode == 0, result.stderr
     config = _compose(argv)
-    assert config.actor_rollout_ref.model.path == "Qwen/Qwen3.5-4B"
-    assert config.data.train_files.endswith("/data/visulogic/train.parquet")
-    assert config.data.val_files.endswith("/data/visulogic/val.parquet")
+    assert config.actor_rollout_ref.model.path == "Fancy-MLLM/R1-Onevision-7B"
+    assert config.data.train_files.endswith("/data/mathvision/train.parquet")
+    assert config.data.val_files.endswith("/data/mathvision/val.parquet")
     assert config.actor_rollout_ref.rollout.n == 4
     assert config.distillation.distillation_loss.use_task_rewards is True
     assert config.distillation.distillation_loss.use_policy_gradient is False
     assert config.distillation.distillation_loss.distillation_loss_coef == 1.0
-    assert config.reward.custom_reward_function.path.endswith("/visulogic_reward.py")
+    assert config.reward.custom_reward_function.path.endswith("/mmk12_reward.py")
+    assert config.reward.custom_reward_function.reward_kwargs.format_score == 0
+    assert "enable_thinking" not in config.data.apply_chat_template_kwargs
+    assert list(config.actor_rollout_ref.model.target_modules) == ["q_proj", "k_proj", "v_proj", "o_proj"]
+    expected_devices = 8 if launcher == MATHVISION_NPU_LAUNCHER else 4
+    assert (config.trainer.n_gpus_per_node, config.distillation.n_gpus_per_node) == (expected_devices, expected_devices)
+    if launcher == MATHVISION_NPU_LAUNCHER:
+        assert config.actor_rollout_ref.rollout.logprobs_mode == "raw_logprobs"
+        assert config.actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.weight_nz_mode == 0
     assert config.trainer.val_before_train is True
-    assert "qwen3_5_4b_lora_visulogic" in config.trainer.experiment_name
+    assert "r1_onevision_7b_lora_mathvision" in config.trainer.experiment_name
     [teacher] = omega_conf_to_dataclass(config.distillation).teacher_models.values()
     assert type(teacher) is DistillationTeacherModelConfig
-    assert teacher.model_path == "Qwen/Qwen3-VL-32B-Thinking"
+    assert teacher.model_path == "Qwen/Qwen3.5-9B"
     assert teacher.inference.name == "vllm"
     loss = build_omni_distillation_actor_loss(config)
     assert loss.keywords["distillation_config"].distillation_loss.use_task_rewards is True
     assert loss.keywords["bpm_config"].teacher_chat_template_kwargs == {"enable_thinking": True}
 
 
-def test_visulogic_recipe_preserves_paths_and_last_caller_override(tmp_path):
+def test_mathvision_recipe_preserves_paths_and_last_caller_override(tmp_path):
     result, argv = _launcher_argv(
         tmp_path,
         "actor_rollout_ref.rollout.n=1",
         "distillation.distillation_loss.use_task_rewards=false",
-        launcher=VISULOGIC_LAUNCHER,
+        launcher=MATHVISION_LAUNCHER,
         STUDENT_PATH="/models/student with spaces",
         TEACHER_PATH="/models/teacher with spaces",
-        TRAIN_FILE="/data/visual logic/train.parquet",
-        VAL_FILE="/data/visual logic/val.parquet",
+        TRAIN_FILE="/data/math vision/train.parquet",
+        VAL_FILE="/data/math vision/val.parquet",
     )
     assert result.returncode == 0, result.stderr
     config = _compose(argv)
     assert config.actor_rollout_ref.model.path == "/models/student with spaces"
     assert config.distillation.teacher_models.teacher_model.model_path == "/models/teacher with spaces"
-    assert config.data.train_files == "/data/visual logic/train.parquet"
-    assert config.data.val_files == "/data/visual logic/val.parquet"
+    assert config.data.train_files == "/data/math vision/train.parquet"
+    assert config.data.val_files == "/data/math vision/val.parquet"
     assert config.actor_rollout_ref.rollout.n == 1
     assert config.distillation.distillation_loss.use_task_rewards is False
 
 
-def test_visulogic_recipe_propagates_trainer_failure(tmp_path):
+def test_mathvision_recipe_propagates_trainer_failure(tmp_path):
     stub_dir = tmp_path / "bin"
     stub_dir.mkdir()
     stub = stub_dir / "python3"
     stub.write_text("#!/usr/bin/env bash\nexit 37\n")
     stub.chmod(0o755)
     result = subprocess.run(
-        ["bash", str(VISULOGIC_NPU_LAUNCHER)],
+        ["bash", str(MATHVISION_NPU_LAUNCHER)],
         env={**os.environ, "PATH": f"{stub_dir}:{os.environ['PATH']}"},
         cwd=REPO_ROOT,
         capture_output=True,
