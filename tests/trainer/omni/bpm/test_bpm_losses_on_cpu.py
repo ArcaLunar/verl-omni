@@ -28,7 +28,7 @@ from verl_omni.trainer.omni.bpm.losses import (
     bpm_row_losses,
     compute_bpm_distillation_loss,
 )
-from verl_omni.trainer.omni.bpm.targets import SampleTargets
+from verl_omni.trainer.omni.bpm.targets import SampleTargets, target_width
 from verl_omni.workers.config.omni import BPMConfig
 
 VOCAB = 6
@@ -190,12 +190,69 @@ def test_logits_stage_and_final_stage_line_up_with_responses():
     assert metrics["distillation/bpm_q_other"] == pytest.approx(0.1, abs=1e-6)
 
 
+def test_high_confidence_row_complement_keeps_gradient():
+    logits = torch.zeros(1, VOCAB)
+    logits[0, 1] = 20.0
+    logits.requires_grad_(True)
+    ids, probs, other, kinds = _rows([RowKind.ONE_TO_ONE], [({1: 0.5}, 0.5)])
+    loss = bpm_row_losses(logits, ids, probs, other, kinds, BPMConfig(beta=0.0)).sum()
+    loss.backward()
+
+    reference = logits.detach().double().requires_grad_(True)
+    probs_ref = torch.softmax(reference, dim=-1)
+    explicit_mass = probs_ref[:, 1]
+    complement_mass = probs_ref[:, [0, 2, 3, 4, 5]].sum(dim=-1)
+    target_explicit = torch.tensor([0.5], dtype=torch.float64)
+    target_other = torch.tensor([0.5], dtype=torch.float64)
+    reference_loss = (
+        target_explicit * (target_explicit.log() - explicit_mass.log())
+        + target_other * (target_other.log() - complement_mass.log())
+    ).sum()
+    reference_loss.backward()
+    torch.testing.assert_close(logits.grad, reference.grad.float(), atol=1e-4, rtol=1e-4)
+    assert logits.grad[0, 0].abs() > 0.05
+
+
 def test_logits_stage_rejects_misaligned_targets_and_unknown_strategy():
     data = _micro_batch()
     with pytest.raises(ValueError, match="do not match"):
         bpm_logits_loss(SimpleNamespace(strategy="fsdp"), BPMConfig(), data, torch.randn(1, 7, VOCAB), "thd")
     with pytest.raises(NotImplementedError, match="strategy"):
         bpm_logits_loss(SimpleNamespace(strategy="torchtitan"), BPMConfig(), data, torch.randn(1, 8, VOCAB), "thd")
+    with pytest.raises(ValueError, match="packed BPM targets need"):
+        bpm_logits_loss(
+            SimpleNamespace(strategy="fsdp"),
+            BPMConfig(),
+            data,
+            torch.randn(1, 8, VOCAB),
+            "thd",
+            expected_target_width=1 + target_width(2),
+        )
+
+
+def test_fused_topk_logits_rejected():
+    data = _micro_batch()
+    with pytest.raises(ValueError, match="full student logits"):
+        bpm_distillation_ppo_loss(
+            SimpleNamespace(strategy="fsdp2"),
+            None,
+            BPMConfig(),
+            data=data,
+            student_topk_log_probs=torch.randn(1, 8, 1),
+        )
+
+
+def test_logits_stage_rejects_wrong_packed_target_width():
+    data = _micro_batch()
+    distillation = SimpleNamespace(distillation_loss=SimpleNamespace(topk=2))
+    with pytest.raises(ValueError, match="packed BPM targets need"):
+        bpm_distillation_ppo_loss(
+            SimpleNamespace(strategy="fsdp2"),
+            distillation,
+            BPMConfig(),
+            data=data,
+            student_logits=torch.randn(1, 8, VOCAB),
+        )
 
 
 def test_megatron_logits_stage_forwards_pack_and_cp_kwargs(monkeypatch):
@@ -205,8 +262,19 @@ def test_megatron_logits_stage_forwards_pack_and_cp_kwargs(monkeypatch):
     data = _micro_batch()
     calls = []
 
-    def fake_thd(tensor, *, pre_process, quant_align_size=None, local_cp_size=None, cp_layout="zigzag"):
-        calls.append(("thd", pre_process, quant_align_size, local_cp_size, cp_layout))
+    def fake_thd(
+        tensor,
+        *,
+        pre_process,
+        quant_align_size=None,
+        min_local_rows=None,
+        pad_to_length_bucket=None,
+        local_cp_size=None,
+        cp_layout="zigzag",
+    ):
+        calls.append(
+            ("thd", pre_process, quant_align_size, min_local_rows, pad_to_length_bucket, local_cp_size, cp_layout)
+        )
         return (tensor.values().unsqueeze(0),)
 
     def fake_bshd(tensor, *, pre_process, use_fp8_padding=False):
@@ -237,8 +305,10 @@ def test_megatron_logits_stage_forwards_pack_and_cp_kwargs(monkeypatch):
         student_logits=logits,
         data_format="thd",
         quant_align_size=16,
+        min_local_rows=8,
         cp_layout="contiguous",
         local_cp_size=2,
+        pad_to_length_bucket=64,
     )
     bpm_distillation_ppo_loss(
         actor,
@@ -250,8 +320,8 @@ def test_megatron_logits_stage_forwards_pack_and_cp_kwargs(monkeypatch):
         quant_align_size=16,
     )
     assert calls == [
-        ("thd", True, 16, 2, "contiguous"),
-        ("thd", True, 16, 2, "contiguous"),
+        ("thd", True, 16, 8, 64, 2, "contiguous"),
+        ("thd", True, 16, 8, 64, 2, "contiguous"),
         ("bshd", True, True),
         ("bshd", True, True),
     ]

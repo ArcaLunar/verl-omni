@@ -40,6 +40,7 @@ from verl.workers.utils.padding import no_padding_2_padding
 
 from verl_omni.trainer.omni.bpm.alignment import RowKind
 from verl_omni.trainer.omni.bpm.encoding import unpack_targets
+from verl_omni.trainer.omni.bpm.targets import target_width
 from verl_omni.trainer.omni.omni_algos import register_omni_distillation_actor_loss
 from verl_omni.workers.config.omni import BPMConfig
 
@@ -54,6 +55,15 @@ _DIVERGENCE_KINDS = (
 )
 _FSDP_STRATEGIES = {"fsdp", "fsdp2", "veomni"}
 _EPS = 1e-12
+_BPM_AGENT_LOOP_MANAGER = "verl_omni.trainer.omni.bpm.agent_loop.BPMAgentLoopManagerTQ"
+
+
+def _expected_target_width(distillation_config: Optional[DistillationConfig]) -> Optional[int]:
+    if distillation_config is None:
+        return None
+    loss_config = getattr(distillation_config, "distillation_loss", None)
+    topk = getattr(loss_config, "topk", None) if loss_config is not None else None
+    return None if topk is None else 1 + target_width(int(topk))
 
 
 def _is_content_kind(kinds: torch.Tensor) -> torch.Tensor:
@@ -80,11 +90,15 @@ def _chunk_row_losses(
     log_z = torch.logsumexp(logits, dim=-1, keepdim=True)
     explicit = cell_probs > 0
     cell_logp = torch.gather(logits, -1, cell_ids) - log_z  # [n, W]
-    # a finite sentinel keeps the gradient of rows without explicit cells free of NaN
-    sentinel = torch.finfo(cell_logp.dtype).min
-    log_p_in = torch.logsumexp(torch.where(explicit, cell_logp, torch.full_like(cell_logp, sentinel)), dim=-1)
-    log_p_in = log_p_in.clamp(max=-torch.finfo(cell_logp.dtype).eps)
-    log_p_other = torch.log(-torch.expm1(log_p_in))  # log(1 - p_in), stable as p_in -> 1
+    sentinel = torch.finfo(logits.dtype).min
+    # log p_other from the complement logits so it stays exact and differentiable as p_in -> 1.
+    dummy_column = logits.shape[1]
+    cell_index = torch.where(explicit, cell_ids.clamp_min(0), torch.full_like(cell_ids, dummy_column))
+    explicit_mask = logits.new_zeros((logits.shape[0], dummy_column + 1), dtype=torch.bool)
+    mask_rows = torch.arange(logits.shape[0], device=logits.device).unsqueeze(1).expand_as(cell_index)
+    explicit_mask[mask_rows, cell_index] = True
+    complement_logits = logits.masked_fill(explicit_mask[:, :-1], sentinel)
+    log_p_other = torch.logsumexp(complement_logits, dim=-1) - log_z.squeeze(-1)
 
     target = torch.cat([torch.where(explicit, cell_probs.float(), 0.0), other.float().unsqueeze(-1)], dim=-1)
     log_p = torch.cat([torch.where(explicit, cell_logp, 0.0), log_p_other.unsqueeze(-1)], dim=-1)
@@ -160,12 +174,16 @@ def _split_teacher_fields(
     data_format: str,
     *,
     quant_align_size: Optional[int] = None,
+    min_local_rows: Optional[int] = None,
     cp_layout: str = "zigzag",
     local_cp_size: Optional[int] = None,
+    pad_to_length_bucket: Optional[int] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Lay the packed teacher fields out like the student logits on this rank."""
     packed_ids, packed_probs = data["teacher_ids"], data["teacher_logprobs"]
     if strategy in _FSDP_STRATEGIES:
+        if pad_to_length_bucket is not None:
+            raise NotImplementedError("BPM teacher fields do not support pad_to_length_bucket under FSDP.")
         from verl.utils.ulysses import get_ulysses_sequence_parallel_world_size, slice_input_tensor
 
         packed_ids, packed_probs = packed_ids.values().unsqueeze(0), packed_probs.values().unsqueeze(0)
@@ -179,7 +197,13 @@ def _split_teacher_fields(
         if parallel_state.get_tensor_model_parallel_world_size() > 1:
             raise NotImplementedError("BPM needs full-vocabulary student logits; use tensor_model_parallel_size=1.")
         if data_format == "thd":
-            thd_kwargs = dict(quant_align_size=quant_align_size, local_cp_size=local_cp_size, cp_layout=cp_layout)
+            thd_kwargs = dict(
+                quant_align_size=quant_align_size,
+                min_local_rows=min_local_rows,
+                pad_to_length_bucket=pad_to_length_bucket,
+                local_cp_size=local_cp_size,
+                cp_layout=cp_layout,
+            )
             return (
                 preprocess_thd_engine(packed_ids, pre_process=True, **thd_kwargs)[0],
                 preprocess_thd_engine(packed_probs, pre_process=True, **thd_kwargs)[0],
@@ -200,8 +224,11 @@ def bpm_logits_loss(
     data_format: str,
     *,
     quant_align_size: Optional[int] = None,
+    min_local_rows: Optional[int] = None,
     cp_layout: str = "zigzag",
     local_cp_size: Optional[int] = None,
+    pad_to_length_bucket: Optional[int] = None,
+    expected_target_width: Optional[int] = None,
 ) -> dict[str, torch.Tensor]:
     """Logits-processor stage: per-token BPM loss and diagnostics.
 
@@ -213,8 +240,11 @@ def bpm_logits_loss(
         student_logits: ``(B, T_local, V)`` student logits on this rank.
         data_format: ``"thd"`` or ``"bshd"`` (Megatron only).
         quant_align_size: Low-precision packed-length alignment used by Megatron.
+        min_local_rows: Dynamic context-parallel minimum local rows used by Megatron.
         cp_layout: Context-parallel THD row layout used by Megatron.
         local_cp_size: Dynamic context-parallel group size used by Megatron.
+        pad_to_length_bucket: Static packed-length bucket used by Megatron.
+        expected_target_width: Expected ``teacher_ids`` / ``teacher_logprobs`` width.
 
     Returns:
         dict[str, torch.Tensor]: ``(B, T_local)`` tensors ``distillation_losses``, ``bpm_row_kind``
@@ -225,9 +255,17 @@ def bpm_logits_loss(
         config.strategy,
         data_format,
         quant_align_size=quant_align_size,
+        min_local_rows=min_local_rows,
         cp_layout=cp_layout,
         local_cp_size=local_cp_size,
+        pad_to_length_bucket=pad_to_length_bucket,
     )
+    if expected_target_width is not None and packed_ids.shape[-1] != expected_target_width:
+        raise ValueError(
+            f"BPM teacher fields have width {packed_ids.shape[-1]}, but packed BPM targets need "
+            f"{expected_target_width}; set actor_rollout_ref.rollout.agent.agent_loop_manager_class="
+            f"{_BPM_AGENT_LOOP_MANAGER}."
+        )
     if packed_ids.shape[:2] != student_logits.shape[:2]:
         raise ValueError(
             f"BPM targets {tuple(packed_ids.shape[:2])} do not match student logits {tuple(student_logits.shape[:2])}."
@@ -287,12 +325,17 @@ def bpm_distillation_ppo_loss(
     data: TensorDict = None,
     dp_group=None,
     student_logits: torch.Tensor = None,
+    student_topk_log_probs: torch.Tensor = None,
     data_format: str = "thd",
     quant_align_size: Optional[int] = None,
+    min_local_rows: Optional[int] = None,
     cp_layout: str = "zigzag",
     local_cp_size: Optional[int] = None,
+    pad_to_length_bucket: Optional[int] = None,
 ):
     """Actor loss for ``loss_mode=bpm``: BPM in the logits processor, verl's distillation loss after."""
+    if student_topk_log_probs is not None:
+        raise ValueError("BPM requires full student logits; set actor_rollout_ref.model.use_fused_kernels=false.")
     if student_logits is not None:
         return bpm_logits_loss(
             config,
@@ -301,8 +344,11 @@ def bpm_distillation_ppo_loss(
             student_logits,
             data_format,
             quant_align_size=quant_align_size,
+            min_local_rows=min_local_rows,
             cp_layout=cp_layout,
             local_cp_size=local_cp_size,
+            pad_to_length_bucket=pad_to_length_bucket,
+            expected_target_width=_expected_target_width(distillation_config),
         )
     return distillation_ppo_loss(config, distillation_config, model_output, data, dp_group)
 
@@ -327,6 +373,15 @@ def build_bpm_actor_loss(config) -> Callable:
         raise ValueError("BPM losses must not be clamped; set distillation.distillation_loss.loss_max_clamp=null.")
     if loss_config.use_policy_gradient:
         raise ValueError("BPM is a supervised loss; set distillation.distillation_loss.use_policy_gradient=false.")
+    rollout = config.actor_rollout_ref.rollout
+    agent_config = rollout.get("agent", {}) if hasattr(rollout, "get") else getattr(rollout, "agent", {})
+    agent_manager = agent_config.get("agent_loop_manager_class") if agent_config else None
+    if agent_manager != _BPM_AGENT_LOOP_MANAGER:
+        raise ValueError(
+            "BPM targets are built by the BPM agent loop; set "
+            f"+actor_rollout_ref.rollout.agent.agent_loop_manager_class={_BPM_AGENT_LOOP_MANAGER}, "
+            f"got {agent_manager!r}."
+        )
     if config.actor_rollout_ref.model.get("use_fused_kernels", False):
         raise ValueError("BPM requires full student logits; set actor_rollout_ref.model.use_fused_kernels=false.")
     rollout_temperature = config.actor_rollout_ref.rollout.get("temperature", 1.0)

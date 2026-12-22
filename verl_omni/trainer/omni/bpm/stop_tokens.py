@@ -68,12 +68,14 @@ def chat_template_turn_end_ids(tokenizer, template_owner=None) -> set[int]:
     Args:
         tokenizer: Tokenizer that defines the special-token ids.
         template_owner: Object whose ``apply_chat_template`` renders the conversation, e.g. a
-            VLM processor. Defaults to ``tokenizer``.
+            VLM processor. Defaults to ``tokenizer``; falls back to ``tokenizer`` without a template.
 
     Returns:
         set[int]: Turn-end token ids; empty if the template cannot render a plain conversation.
     """
     owner = template_owner if template_owner is not None else tokenizer
+    if getattr(owner, "chat_template", None) is None:
+        owner = tokenizer
     if getattr(owner, "chat_template", None) is None:
         return set()
     messages = [

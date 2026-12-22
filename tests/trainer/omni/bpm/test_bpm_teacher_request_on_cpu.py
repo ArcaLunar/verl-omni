@@ -13,6 +13,8 @@
 # limitations under the License.
 """BPM teacher prefill request: response text, think seam, template rendering, row slicing."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
@@ -116,6 +118,20 @@ def test_build_teacher_request_appends_the_generation_suffix():
         generation_suffix=" to=user:",
     )
     assert tokenizer.decode(request.prompt_ids) == "<|user|>solve 2 + 2<|assistant|> to=user:"
+    assert tokenizer.decode(request.response_ids) == "4"
+
+
+def test_build_teacher_request_falls_back_to_the_tokenizer_template():
+    tokenizer = _teacher_tokenizer()
+    messages = [{"role": "user", "content": "solve 2 + 2"}]
+    request = build_teacher_request(
+        messages,
+        "4",
+        tokenizer=tokenizer,
+        template_owner=SimpleNamespace(chat_template=None),
+        chat_template_kwargs={"enable_thinking": False},
+    )
+    assert tokenizer.decode(request.prompt_ids) == "<|user|>solve 2 + 2<|assistant|>"
     assert tokenizer.decode(request.response_ids) == "4"
 
 

@@ -83,6 +83,26 @@ def test_counterfactual_longer_student_token_on_aligned_row(make_bridge, teacher
     assert other == pytest.approx(0.0, abs=1e-6)
 
 
+def test_spanning_row_keeps_realized_chain_when_deeper_counterfactual_fails(make_bridge, teacher_rows):
+    # realized "abc" spans teacher tokens "ab" and the start of "cd"; the longer counterfactual
+    # "abcde" needs teacher token "ef", which is outside row 2's top-k.
+    bridge = make_bridge(
+        {1: "abc", 2: "abcde", 3: "a", 4: "def", 5: "ab"},
+        {11: "ab", 12: "cd", 13: "ef", 14: "x"},
+    )
+    rows = [
+        {11: 0.6, 14: 0.4},
+        {12: 0.7, 14: 0.3},
+        {14: 1.0},
+        {TEACHER_STOP: 1.0},
+    ]
+    targets = _build(bridge, [1, 4, STUDENT_STOP], [11, 12, 13], rows, teacher_rows)
+    assert targets.kinds[0] == RowKind.N_TO_ONE
+    cells, other = _row(targets, 0)
+    assert cells == pytest.approx({1: 0.6 * 0.7, 5: 0.6 - 0.6 * 0.7})
+    assert other == pytest.approx(0.4, abs=1e-6)
+
+
 def test_interior_conditional_and_forced_delta(make_bridge, teacher_rows):
     # teacher "10" splits into student "1" + "0"; the "0" row conditions on the realized "1"
     bridge = make_bridge({1: "1", 2: "0", 3: "2"}, {11: "10", 12: "1", 13: "12", 14: "2"})
@@ -98,6 +118,16 @@ def test_interior_conditional_and_forced_delta(make_bridge, teacher_rows):
     delta = _build(bridge, [1, 2], [11], [{11: 0.6, 14: 0.4}, {TEACHER_STOP: 1.0}], teacher_rows)
     assert delta.kinds[1] == RowKind.FORCED_DELTA
     assert _row(delta, 1) == ({2: 1.0}, 0.0)
+
+
+def test_forced_delta_ignores_zero_probability_candidates(make_bridge):
+    bridge = make_bridge({1: "1", 2: "0", 3: "x"}, {11: "10", 12: "1x", 13: "x"})
+    alignment = align_sample(bridge, [1, 2], [11], whitespace_mask="all")
+    ids = np.array([[11, 12], [TEACHER_STOP, -1]], dtype=np.int64)
+    logprobs = np.array([[np.log(0.6), -np.inf], [0.0, -np.inf]], dtype=np.float64)
+    targets = build_sample_targets(bridge, alignment, ids, logprobs)
+    assert targets.kinds[1] == RowKind.FORCED_DELTA
+    assert _row(targets, 1) == ({2: 1.0}, 0.0)
 
 
 def test_m_to_n_row_conditions_then_moves_chain_mass(make_bridge, teacher_rows):

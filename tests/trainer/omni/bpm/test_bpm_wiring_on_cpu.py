@@ -31,6 +31,7 @@ from verl_omni.trainer.omni.omni_algos import build_omni_distillation_actor_loss
 from verl_omni.workers.config.omni import BPMConfig
 
 CONFIG_DIR = Path(__file__).parents[4] / "verl_omni/trainer/config"
+BPM_MANAGER_FQN = "verl_omni.trainer.omni.bpm.agent_loop.BPMAgentLoopManagerTQ"
 
 
 def _bpm_run_config():
@@ -41,6 +42,9 @@ def _bpm_run_config():
     config.distillation.teacher_models.teacher_model.model_path = "teacher"
     config.actor_rollout_ref.actor.loss_agg_mode = "token-mean"
     config.actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu = 1
+    OmegaConf.update(
+        config, "actor_rollout_ref.rollout.agent.agent_loop_manager_class", BPM_MANAGER_FQN, force_add=True
+    )
     return config
 
 
@@ -79,6 +83,14 @@ def test_actor_loss_builder_rejects_settings_that_change_the_objective(path, val
         build_omni_distillation_actor_loss(config)
 
 
+@pytest.mark.parametrize("manager", [None, "verl.experimental.agent_loop.AgentLoopManager"])
+def test_actor_loss_builder_requires_the_bpm_agent_loop_manager(manager):
+    config = _bpm_run_config()
+    OmegaConf.update(config, "actor_rollout_ref.rollout.agent.agent_loop_manager_class", manager, force_add=True)
+    with pytest.raises(ValueError, match="BPMAgentLoopManagerTQ"):
+        build_omni_distillation_actor_loss(config)
+
+
 def test_manager_is_loadable_by_fqn_and_spawns_bpm_workers(monkeypatch):
     fqn = "verl_omni.trainer.omni.bpm.agent_loop.BPMAgentLoopManagerTQ"
     manager_cls = load_class_from_fqn(fqn, "AgentLoopManager")
@@ -99,10 +111,13 @@ def test_overridden_verl_contracts_are_unchanged():
         "data",
         "dp_group",
         "student_logits",
+        "student_topk_log_probs",
         "data_format",
         "quant_align_size",
+        "min_local_rows",
         "cp_layout",
         "local_cp_size",
+        "pad_to_length_bucket",
     ]
     bpm_params = [p for p in inspect.signature(bpm_distillation_ppo_loss).parameters if p != "bpm_config"]
     assert bpm_params == distill_params

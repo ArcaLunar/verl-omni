@@ -59,7 +59,7 @@ Distillation settings required by BPM:
 | --- | --- |
 | `distillation.enabled` | `true` |
 | `distillation.distillation_loss.loss_mode` | `bpm` |
-| `distillation.distillation_loss.topk` | teacher top-k, e.g. `64` |
+| `distillation.distillation_loss.topk` | teacher top-k, e.g. `128` |
 | `distillation.distillation_loss.use_policy_gradient` | `false` |
 | `distillation.distillation_loss.loss_max_clamp` | `null` |
 | `actor_rollout_ref.actor.loss_agg_mode` | `token-mean` |
@@ -124,7 +124,7 @@ Smoke: `tests/special_e2e/run_bpm_qwen3_omni_thinker_lora_smoke.sh` (GPU) and
 `run_bpm_qwen3_omni_thinker_lora_npu_smoke.sh` (Ascend NPU) build a tiny Qwen3-Omni student
 and a tiny Qwen3.5-MoE teacher with differently trained tokenizers and run two steps on
 3 devices. The random tiny teacher's softmax is nearly uniform, so the smoke uses its whole
-vocabulary as the teacher top-k (the trained-teacher recipe keeps `TOPK=64`); with a small
+vocabulary as the teacher top-k (the trained-teacher recipe keeps `TOPK=128`); with a small
 top-k the realized teacher tokens stay outside it and every spanning row is classified
 `TEACHER_TOKEN_MISSING`.
 

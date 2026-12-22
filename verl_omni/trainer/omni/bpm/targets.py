@@ -158,9 +158,9 @@ class _TargetBuilder:
                 continue
             prefix_mass += prob
             student_id = self.bridge.longest_student_prefix(data[within:], max_len=remaining_len)
-            if student_id >= 0:
+            if student_id >= 0 and prob > 0.0:
                 target[student_id] = target.get(student_id, 0.0) + prob
-        if prefix_mass <= 0.0:
+        if not np.isfinite(prefix_mass) or prefix_mass <= 0.0:
             return None
         return {student_id: mass / prefix_mass for student_id, mass in target.items()}, prefix_mass
 
@@ -200,14 +200,17 @@ class _TargetBuilder:
             candidates = [c for c in candidates if c[1] < realized[1]][: MAX_CHAIN_CANDIDATES - 1] + [realized]
         head = self.bridge.teacher_token_bytes[alignment.teacher_ids[teacher_index]][:within]
         masses = []
+        realized_done = False
         for student_id, length in candidates:
             mass = self.chain_mass(teacher_index, head + alignment.content_bytes[start : start + length])
             if mass is None:
-                # Deeper candidates, the realized token included, share the missing factor.
-                if realized is not None:
+                # A failure before the realized token also invalidates the realized chain.
+                if realized is not None and not realized_done:
                     return None
                 break
             masses.append((student_id, mass))
+            if realized is not None and int(student_id) == int(realized[0]) and int(length) == int(realized[1]):
+                realized_done = True
         return masses
 
 
@@ -300,7 +303,7 @@ def build_sample_targets(
             result = builder.conditional(row.teacher_index, row.within, remaining_len)
             if result is not None:
                 target = result[0]
-                if set(target) == {row.student_id} and abs(target[row.student_id] - 1.0) < 1e-9:
+                if len(target) == 1 and abs(target.get(row.student_id, 0.0) - 1.0) < 1e-12:
                     targets.kinds[position] = RowKind.FORCED_DELTA
                     target = {row.student_id: 1.0}
         elif row.kind == RowKind.M_TO_N:

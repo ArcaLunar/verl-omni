@@ -13,6 +13,8 @@
 # limitations under the License.
 """BPM tokenizer bridge: byte maps, phi, prefix queries and stop detection."""
 
+from types import SimpleNamespace
+
 import pytest
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 from transformers import PreTrainedTokenizerFast
@@ -127,6 +129,7 @@ def test_detect_stop_token_ids_reads_template_turn_end():
     tokenizer = _byte_level_tokenizer(["hello world"] * 10)
     stop_ids = detect_stop_token_ids(tokenizer)
     assert stop_ids == {tokenizer.eos_token_id, tokenizer.convert_tokens_to_ids("<|im_end|>")}
+    assert detect_stop_token_ids(tokenizer, template_owner=SimpleNamespace(chat_template=None)) == stop_ids
 
 
 def test_detect_stop_token_ids_adds_generation_config_eos(tmp_path):

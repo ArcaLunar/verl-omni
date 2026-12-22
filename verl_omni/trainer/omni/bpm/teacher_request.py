@@ -155,7 +155,7 @@ def build_teacher_request(
         response_text: Student response text from :func:`student_response_text`.
         tokenizer: Teacher tokenizer.
         template_owner: Object owning the teacher chat template (e.g. a VLM processor).
-            Defaults to ``tokenizer``.
+            Defaults to ``tokenizer``; falls back to ``tokenizer`` when it has no template.
         chat_template_kwargs: Extra keyword arguments for ``apply_chat_template``.
         generation_suffix: Text appended to the rendered generation prompt, where the
             assistant answer starts.
@@ -171,6 +171,8 @@ def build_teacher_request(
     if tokenizer.eos_token_id is None:
         raise ValueError("The teacher tokenizer needs an eos_token_id to close the prefill sequence.")
     owner = template_owner if template_owner is not None else tokenizer
+    if getattr(owner, "chat_template", None) is None:
+        owner = tokenizer
     template_kwargs = dict(chat_template_kwargs or {})
     if tools is not None:
         template_kwargs["tools"] = tools
