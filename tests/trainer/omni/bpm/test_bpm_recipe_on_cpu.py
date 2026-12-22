@@ -25,6 +25,7 @@ from verl.utils.import_utils import load_class_from_fqn
 from verl.workers.config import DistillationTeacherModelConfig
 
 from verl_omni.pipelines.model_base import OmniModelBase
+from verl_omni.pipelines.qwen3_5.thinker_training_adapter import Qwen3_5ThinkerAdapter
 from verl_omni.pipelines.qwen3_vl.thinker_training_adapter import Qwen3VLThinkerAdapter
 from verl_omni.trainer.omni.bpm.agent_loop import BPMAgentLoopManagerTQ
 from verl_omni.trainer.omni.omni_algos import build_omni_distillation_actor_loss
@@ -33,6 +34,18 @@ REPO_ROOT = Path(__file__).parents[4]
 LAUNCHER = REPO_ROOT / "examples/bpm_trainer/qwen3_vl/run_qwen3_vl_2b_thinking_bpm_lora_mmmu_pro_qwen3_5_27b.sh"
 NPU_LAUNCHER = (
     REPO_ROOT / "examples/bpm_trainer/qwen3_vl/run_qwen3_vl_2b_thinking_bpm_lora_mmmu_pro_qwen3_5_27b_npu.sh"
+)
+QWEN3_5_QWEN3_32B_LAUNCHER = (
+    REPO_ROOT / "examples/bpm_trainer/qwen3_5/run_qwen3_5_2b_bpm_lora_dapo_math_qwen3_32b.sh"
+)
+QWEN3_5_QWEN3_32B_NPU_LAUNCHER = (
+    REPO_ROOT / "examples/bpm_trainer/qwen3_5/run_qwen3_5_2b_bpm_lora_dapo_math_qwen3_32b_npu.sh"
+)
+QWEN3_5_GLM_Z1_LAUNCHER = (
+    REPO_ROOT / "examples/bpm_trainer/qwen3_5/run_qwen3_5_2b_bpm_lora_dapo_math_glm_z1_9b.sh"
+)
+QWEN3_5_GLM_Z1_NPU_LAUNCHER = (
+    REPO_ROOT / "examples/bpm_trainer/qwen3_5/run_qwen3_5_2b_bpm_lora_dapo_math_glm_z1_9b_npu.sh"
 )
 
 
@@ -227,3 +240,131 @@ def test_mmk12_thinking_prompt_style_omits_duplicate_think_instruction():
     assert "<answer>" in thinking_prompt and "\\boxed{}" in thinking_prompt
     with pytest.raises(ValueError, match="prompt_style"):
         mmk12.make_map_fn("train", prompt_style="unknown")
+
+
+def test_qwen3_5_dapo_math_qwen3_32b_recipe_defaults(tmp_path):
+    assert OmniModelBase.peek_class("Qwen3_5ForConditionalGeneration", "thinker") is Qwen3_5ThinkerAdapter
+    result, argv = _launcher_argv(
+        tmp_path,
+        "trainer.total_epochs=1",
+        launcher=QWEN3_5_QWEN3_32B_LAUNCHER,
+        STUDENT_PATH="",
+        TEACHER_PATH="",
+        TRAIN_FILE="",
+        VAL_FILE="",
+    )
+    assert result.returncode == 0, result.stderr
+    config = _compose(argv)
+    assert config.actor_rollout_ref.model.path == "Qwen/Qwen3.5-2B"
+    assert config.data.train_files.endswith("/data/dapo_math/train.parquet")
+    val_files = list(config.data.val_files)
+    assert len(val_files) == 2
+    assert val_files[0].endswith("/data/dapo_math/math500.parquet")
+    assert val_files[1].endswith("/data/dapo_math/aime26.parquet")
+    assert config.data.apply_chat_template_kwargs.enable_thinking is True
+    assert config.actor_rollout_ref.model.exclude_modules == ".*visual.*"
+    targets = set(config.actor_rollout_ref.model.target_modules)
+    assert {"q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z", "out_proj", "gate_proj"} <= targets
+    assert (config.trainer.n_gpus_per_node, config.distillation.n_gpus_per_node) == (4, 4)
+
+    distillation = omega_conf_to_dataclass(config.distillation)
+    [teacher] = distillation.teacher_models.values()
+    assert type(teacher) is DistillationTeacherModelConfig
+    assert teacher.model_path == "Qwen/Qwen3-32B"
+    assert (teacher.inference.name, teacher.inference.tensor_model_parallel_size, teacher.num_replicas) == (
+        "vllm",
+        4,
+        1,
+    )
+    assert teacher.inference.engine_kwargs["vllm"]["max_logprobs"] == 128
+
+    bpm = build_omni_distillation_actor_loss(config).keywords["bpm_config"]
+    assert (bpm.beta, bpm.whitespace_mask, bpm.teacher_modalities) == (0.0, "indentation", [])
+    assert bpm.teacher_chat_template_kwargs == {"enable_thinking": True}
+    manager_fqn = config.actor_rollout_ref.rollout.agent.agent_loop_manager_class
+    assert load_class_from_fqn(manager_fqn, "AgentLoopManager") is BPMAgentLoopManagerTQ
+
+
+def test_qwen3_5_dapo_math_glm_z1_9b_recipe_defaults(tmp_path):
+    result, argv = _launcher_argv(
+        tmp_path,
+        "trainer.total_epochs=1",
+        launcher=QWEN3_5_GLM_Z1_LAUNCHER,
+        STUDENT_PATH="",
+        TEACHER_PATH="",
+        TRAIN_FILE="",
+        VAL_FILE="",
+    )
+    assert result.returncode == 0, result.stderr
+    config = _compose(argv)
+    assert config.actor_rollout_ref.model.path == "Qwen/Qwen3.5-2B"
+    assert config.trainer.experiment_name == "qwen3_5_2b_lora_dapo_math_bpm_glm_z1_9b"
+    assert (config.trainer.n_gpus_per_node, config.distillation.n_gpus_per_node) == (4, 4)
+
+    distillation = omega_conf_to_dataclass(config.distillation)
+    [teacher] = distillation.teacher_models.values()
+    assert teacher.model_path == "zai-org/GLM-Z1-9B-0414"
+    assert (teacher.inference.name, teacher.inference.tensor_model_parallel_size, teacher.num_replicas) == (
+        "vllm",
+        1,
+        4,
+    )
+
+    bpm = build_omni_distillation_actor_loss(config).keywords["bpm_config"]
+    assert (bpm.beta, bpm.whitespace_mask, bpm.teacher_modalities) == (0.0, "indentation", [])
+    assert bpm.teacher_chat_template_kwargs == {}
+
+
+@pytest.mark.parametrize(
+    ("launcher", "expected_teacher", "expected_tp", "expected_replicas", "expected_exp"),
+    [
+        (
+            QWEN3_5_QWEN3_32B_NPU_LAUNCHER,
+            "Qwen/Qwen3-32B",
+            4,
+            1,
+            "qwen3_5_2b_lora_dapo_math_bpm_qwen3_32b_npu",
+        ),
+        (
+            QWEN3_5_GLM_Z1_NPU_LAUNCHER,
+            "zai-org/GLM-Z1-9B-0414",
+            1,
+            4,
+            "qwen3_5_2b_lora_dapo_math_bpm_glm_z1_9b_npu",
+        ),
+    ],
+)
+def test_qwen3_5_dapo_math_npu_variants_default_to_4_plus_4_npus(
+    tmp_path, launcher, expected_teacher, expected_tp, expected_replicas, expected_exp
+):
+    result, argv = _launcher_argv(
+        tmp_path,
+        "trainer.total_epochs=1",
+        launcher=launcher,
+        TRAIN_GPUS="",
+        TEACHER_GPUS="",
+        STUDENT_TP="",
+        TEACHER_TP="",
+    )
+    assert result.returncode == 0, result.stderr
+    config = _compose(argv)
+    assert config.trainer.device == "npu"
+    assert config.trainer.experiment_name == expected_exp
+    assert (config.trainer.n_gpus_per_node, config.distillation.n_gpus_per_node) == (4, 4)
+    assert config.actor_rollout_ref.rollout.logprobs_mode == "raw_logprobs"
+    assert list(config.trainer.logger) == ["console", "tensorboard"]
+    student_vllm = config.actor_rollout_ref.rollout.engine_kwargs.vllm
+    assert student_vllm["additional_config"]["weight_nz_mode"] == 0
+    assert student_vllm["compilation_config"]["cudagraph_mode"] == "PIECEWISE"
+
+    [teacher] = omega_conf_to_dataclass(config.distillation).teacher_models.values()
+    assert teacher.model_path == expected_teacher
+    assert (teacher.inference.name, teacher.inference.tensor_model_parallel_size, teacher.num_replicas) == (
+        "vllm",
+        expected_tp,
+        expected_replicas,
+    )
+    teacher_vllm = teacher.inference.engine_kwargs["vllm"]
+    assert teacher_vllm["additional_config"]["weight_nz_mode"] == 0
+    assert teacher_vllm["compilation_config"]["cudagraph_mode"] == "PIECEWISE"
+    assert teacher_vllm["max_logprobs"] == 128
