@@ -1,6 +1,6 @@
 # Profiling FlowGRPO / diffusion training in VeRL-Omni
 
-Last updated: 12/08/2026.
+Last updated: 12/18/2026.
 
 VeRL-Omni reuses the profiler subsystem from upstream
 [verl](https://github.com/verl-project/verl) (`verl.utils.profiler`) and exposes
@@ -648,8 +648,9 @@ recipe's own values, minding two couplings:
 
 - **Denoising steps vs. SDE window**: a window reaching past the last
   denoising step produces ragged per-sample tensors and fails rollout
-  post-processing. Pin `sde_window_range=[0,<num_inference_steps>]` and keep
-  `num_inference_steps >= sde_window_size` (the SD3.5 recipe's window —
+  post-processing, and the final step is not a training timestep. Pin
+  `sde_window_range=[0,<num_inference_steps - 1>]` and keep
+  `num_inference_steps > sde_window_size` (the SD3.5 recipe's window —
   size 3, range `[0,5]` — assumes 10 steps).
 - **Batch vs. micro batch**: the diffusion engine chunks batches statically,
   so the per-GPU sample count (`train_batch_size * rollout.n / num actor
@@ -662,7 +663,7 @@ recipe's own values, minding two couplings:
 * Workers are wrapped with `verl.utils.profiler.DistProfilerExtension`, which
   exposes `start_profile`/`stop_profile` Ray methods. The diffusion trainer
   invokes them around each profiled step, mirroring
-  [`verl/trainer/ppo/ray_trainer.py`](https://github.com/verl-project/verl/blob/main/verl/trainer/ppo/ray_trainer.py).
+  [`verl/trainer/ppo/v1/trainer_base.py`](https://github.com/verl-project/verl/blob/f4fb2b63fd00af9bf4c9f584c336436e3cdbc72c/verl/trainer/ppo/v1/trainer_base.py#L1516-L1580).
   The nested actor/reference training workers receive the typed per-role profiler
   config. Actor updates label and advance each mini-batch following the pinned
   `verl/workers/engine_workers.py`, so PyTorch schedules can sub-sample updates.
