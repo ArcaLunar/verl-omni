@@ -1,6 +1,6 @@
 # Cross-Tokenizer On-Policy Distillation (BPM)
 
-Last updated: 11/25/2026.
+Last updated: 12/22/2026.
 
 ## Background
 
@@ -116,8 +116,8 @@ tokenizer, top-k or data problem.
 ## Usage
 
 Recipe:
-[`examples/bpm_trainer/qwen3_5/run_qwen3_5_0_8b_bpm_lora_mmk12_qwen3_vl_32b_thinking.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/bpm_trainer/README.md),
-Qwen3.5-0.8B (LoRA) distilled from Qwen3-VL-32B-Thinking on MMK12, with an Ascend NPU
+[`examples/bpm_trainer/qwen3_vl/run_qwen3_vl_2b_thinking_bpm_lora_mmmu_pro_qwen3_5_27b.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/bpm_trainer/README.md),
+Qwen3-VL-2B-Thinking (LoRA) distilled from Qwen3.5-27B on MMMU-Pro, with an Ascend NPU
 variant (`..._npu.sh`).
 
 Smoke: `tests/special_e2e/run_bpm_qwen3_omni_thinker_lora_smoke.sh` (GPU) and
